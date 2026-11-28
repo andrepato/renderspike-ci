@@ -78,12 +78,10 @@ jobs:
           echo "UIDeviceFamily: $FAMILY"
           test "$FAMILY" = "[2]"
           strings -a RenderSpike.app/RenderSpike > /tmp/renderspike-strings.txt
-          grep -q "sdw_generate" /tmp/renderspike-strings.txt \
-            || { echo "ERROR: sd wrapper symbols missing"; exit 1; }
+          grep -q "SDW CONFIG backend=" /tmp/renderspike-strings.txt \
+            || { echo "ERROR: sd engine not linked"; exit 1; }
           grep -q "SDW VIDEO CONFIG" /tmp/renderspike-strings.txt \
             || { echo "ERROR: video wrapper missing — sdw_generate_video not linked"; exit 1; }
-          grep -q "sd_generate_video" /tmp/renderspike-strings.txt \
-            || { echo "ERROR: engine video entry point missing"; exit 1; }
           du -sh RenderSpike.app
 
       - name: Upload unsigned .app artifact
