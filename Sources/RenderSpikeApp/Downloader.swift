@@ -270,7 +270,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             self.schedulePersist()
             self.notify(fileName, force: true)
             self.pumpQueue()
-        }
+        })
     }
 
     /// Verify a file the user imported through the document picker:
@@ -434,7 +434,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             self.schedulePersist()
             self.notify(stalled.name, force: true)
             self.pumpQueue()
-        }
+        })
     }
 
     // MARK: - Notify (throttled)
