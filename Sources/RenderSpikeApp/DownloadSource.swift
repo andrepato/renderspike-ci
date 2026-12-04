@@ -7,11 +7,18 @@ import FoundationNetworking
 /// that picks between them — the SongSpike Build 10 pattern
 /// (shipped, VALID), itself ported from PersonaSpike: on André's
 /// network huggingface.co can be very slow, while hf-mirror.com
-/// mirrors HF paths 1:1. In Auto mode the app races both with a
-/// real ~8 MB sample download on this device's current network and
-/// downloads from the measurably faster one; the UI shows the
-/// winner and the measured speeds, with a manual Auto / HF /
-/// Mirror override.
+/// mirrors HF paths 1:1. In Auto mode the app races both on this
+/// device's current network and downloads from the measurably
+/// faster one; the UI shows the winner and the measured speeds,
+/// with a manual Auto / HF / Mirror override.
+///
+/// Build 3 made the probe honest: the Build 2 probe timed an
+/// 8 MB sample INCLUDING connection warm-up (DNS/TLS/redirect/
+/// CDN ramp), which understates sustained throughput — on
+/// André's iPad both sources read an identical 0.4 MB/s. The
+/// probe now streams, discards the first ~1 MB as warm-up, and
+/// measures sustained throughput over up to ~32 MB or ~6 s per
+/// source (see ProbeMeter in SegmentedDownload.swift).
 ///
 /// Integrity is source-independent: whichever source wins, landed
 /// files still pass the same header + pinned SHA-256 checks before
@@ -105,12 +112,16 @@ enum SourceRacer {
     static let probeSpeedHFKey = "downloadProbeSpeedHF"
     static let probeSpeedMirrorKey = "downloadProbeSpeedMirror"
 
-    /// The probe downloads at most this many bytes per source
-    /// (a ranged request for the first 8 MB of a large model
-    /// file), time-boxed by the request timeout — short, and it
-    /// never delays a run by more than the probes themselves.
-    static let probeRangeBytes = 8_388_608
-    static let probeTimeoutSeconds: TimeInterval = 20
+    /// The probe requests this many bytes per source (warm-up +
+    /// measured window + slack); the streaming probe cancels as
+    /// soon as ProbeMeter says the measurement is complete, so
+    /// on a fast link only a fraction of this is transferred.
+    static var probeRangeBytes: Int64 {
+        ProbeMeter.warmupBytes + ProbeMeter.maxMeasureBytes + 4 * 1024 * 1024
+    }
+    /// Overall request timeout: the ProbeMeter hard cap plus
+    /// slack for the final delegate callbacks.
+    static let probeTimeoutSeconds: TimeInterval = ProbeMeter.hardTimeoutSeconds + 15
 
     // MARK: - Preference + persisted winner
 
@@ -205,33 +216,26 @@ enum SourceRacer {
 
     // MARK: - Probing
 
-    /// One source's real throughput: a ranged sample download of
-    /// the first `probeRangeBytes` of a large model file, timed.
-    /// Returns bytes/second, or -1 when the source did not deliver
-    /// a usable sample (unreachable, error status, too few bytes).
+    /// One source's sustained throughput: stream the start of a
+    /// large model file, timestamp cumulative-byte samples, and
+    /// let ProbeMeter compute the post-warm-up rate. Returns
+    /// bytes/second, or -1 when the source did not deliver a
+    /// usable sample (unreachable, error status, warm-up never
+    /// crossed). The stream is cancelled the moment the
+    /// measurement window is full — the probe never downloads
+    /// the whole file.
     static func probe(url: URL) async -> Double {
         var request = URLRequest(url: url)
         request.setValue("bytes=0-\(probeRangeBytes - 1)", forHTTPHeaderField: "Range")
         request.timeoutInterval = probeTimeoutSeconds
-        let start = Date()
-        let outcome: (data: Data, response: URLResponse)? =
-            await withCheckedContinuation { continuation in
-                URLSession.shared.dataTask(with: request) { data, response, _ in
-                    if let data, let response {
-                        continuation.resume(returning: (data, response))
-                    } else {
-                        continuation.resume(returning: nil)
-                    }
-                }.resume()
-            }
-        guard let outcome,
-              let http = outcome.response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              outcome.data.count > 100_000 else {
-            return -1
+        let delegate = ProbeStreamDelegate()
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        let samples: [ProbeMeter.Sample] = await withCheckedContinuation { continuation in
+            delegate.begin(session: session, request: request, continuation: continuation)
         }
-        let seconds = max(0.05, Date().timeIntervalSince(start))
-        return Double(outcome.data.count) / seconds
+        session.invalidateAndCancel()
+        guard delegate.statusOK else { return -1 }
+        return ProbeMeter.sustainedSpeed(samples: samples)
     }
 
     /// Race both sources against `sample` (a catalogue file with a
@@ -270,5 +274,72 @@ enum SourceRacer {
 
     static func probeSpeedKey(for source: DownloadSource) -> String {
         source == .huggingFace ? probeSpeedHFKey : probeSpeedMirrorKey
+    }
+}
+
+/// Streaming probe plumbing: counts bytes with timestamps as
+/// they arrive (never buffers the sample in memory), cancels
+/// the task as soon as ProbeMeter's window is full, and hands
+/// the samples back exactly once.
+final class ProbeStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [ProbeMeter.Sample] = []
+    private var received: Int64 = 0
+    private var statusOKFlag = false
+    private var continuation: CheckedContinuation<[ProbeMeter.Sample], Never>?
+    private var resumed = false
+    private var task: URLSessionDataTask?
+
+    var statusOK: Bool { lock.withLock { statusOKFlag } }
+
+    func begin(session: URLSession, request: URLRequest,
+               continuation: CheckedContinuation<[ProbeMeter.Sample], Never>) {
+        let task = session.dataTask(with: request)
+        lock.withLock {
+            self.continuation = continuation
+            self.task = task
+        }
+        task.resume()
+        // Hard stop: if the stream somehow outlives ProbeMeter's
+        // own caps, cancel it — didComplete then resumes with
+        // whatever samples exist.
+        DispatchQueue.global().asyncAfter(deadline: .now() + ProbeMeter.hardTimeoutSeconds + 2) { [weak self] in
+            guard let self, !self.isResumed else { return }
+            self.lock.withLock { self.task }?.cancel()
+        }
+    }
+
+    private var isResumed: Bool { lock.withLock { resumed } }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+            lock.withLock { statusOKFlag = true }
+            completionHandler(.allow)
+        } else {
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let snapshot: [ProbeMeter.Sample] = lock.withLock {
+            received += Int64(data.count)
+            samples.append(ProbeMeter.Sample(bytes: received, at: Date()))
+            return samples
+        }
+        if ProbeMeter.shouldStop(samples: snapshot, now: Date()) {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let (cont, result): (CheckedContinuation<[ProbeMeter.Sample], Never>?, [ProbeMeter.Sample]) =
+            lock.withLock {
+                if resumed { return (nil, []) }
+                resumed = true
+                return (continuation, samples)
+            }
+        cont?.resume(returning: result)
     }
 }

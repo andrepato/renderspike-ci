@@ -50,10 +50,23 @@ struct ModelsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    // Build 3: the active transfer regime.
+                    HStack {
+                        Image(systemName: model.transferRegime == .foreground ? "bolt.fill" : "moon.zzz")
+                            .foregroundStyle(model.transferRegime == .foreground ? .orange : .secondary)
+                        Text(model.transferRegime == .foreground ? "Fast mode — app open" : "Background mode")
+                            .font(.caption)
+                        Spacer()
+                        Text(model.transferRegime == .foreground
+                             ? "full speed while you watch"
+                             : "continues, system-throttled")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 } header: {
                     Text("Download source")
                 } footer: {
-                    Text("Auto races huggingface.co against its mirror hf-mirror.com with a real 8 MB sample when a download starts, and uses the faster one on this network. A pinned source applies from the next file; a download already running keeps its source.")
+                    Text("Auto races huggingface.co against its mirror hf-mirror.com with a sustained sample (first ~1 MB discarded as warm-up, then up to ~32 MB or ~6 s) when a download starts, and uses the faster one on this network. A pinned source applies from the next file; a download already running keeps its source. Files over ~256 MB download in parallel segments from the one chosen source. While the app is open, downloads run at full priority (Fast mode); in the background they hand over to the system background session and keep going, slower.")
                 }
                 ForEach(ModelCatalog.entries) { entry in
                     Section {

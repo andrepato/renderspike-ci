@@ -133,6 +133,20 @@ enum ModelCatalog {
     static func stagingURL(forFile name: String) -> URL { modelsDir.appendingPathComponent(name + ".verifying") }
     static func markerURL(forFile name: String) -> URL { modelsDir.appendingPathComponent(name + ".sha256") }
 
+    /// Segmented downloads (Build 3): per-segment part files and
+    /// the persisted segment offsets for one catalogue file.
+    static func partsDir(forFile name: String) -> URL {
+        let dir = modelsDir.appendingPathComponent(name + ".parts", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    static func partURL(forFile name: String, segment: Int) -> URL {
+        partsDir(forFile: name).appendingPathComponent("seg-\(segment).part")
+    }
+    static func segmentStateURL(forFile name: String) -> URL {
+        modelsDir.appendingPathComponent(name + ".segments.json")
+    }
+
     // MARK: - Verification status
 
     enum FileStatus: Equatable, Sendable {

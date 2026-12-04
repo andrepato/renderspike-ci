@@ -1,11 +1,14 @@
 import Foundation
 
 // Host tests for RenderSpike's pure logic (ModelCatalog +
-// DownloadSource): storage preflight shortfall maths, catalogue
-// integrity, the safetensors/GGUF header check and streamed copy
-// behind Files import, and the fastest-source race decisions.
+// DownloadSource + SegmentedDownload): storage preflight
+// shortfall maths, catalogue integrity, the safetensors/GGUF
+// header check and streamed copy behind Files import, the
+// fastest-source race decisions, and (Build 3) the segment
+// split maths, assembly byte-identity, the 200-fallback signal,
+// handover offset persistence, and the honest probe meter.
 // Run with:
-//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
+//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
 // Exits non-zero on the first failed expectation.
 
 var failures = 0
@@ -189,6 +192,223 @@ expect(SourceRaceResult.formatSpeed(8_400_000) == "8.4 MB/s", "speed formats as 
 expect(SourceRaceResult.formatSpeed(-1) == "—", "unmeasured speed formats as —")
 expect(DownloadSourcePreference.auto.forcedSource == nil, "Auto preference forces nothing")
 expect(DownloadSourcePreference.hfMirror.forcedSource == .hfMirror, "Mirror preference pins the mirror")
+
+// MARK: - Build 3: segment split maths
+
+let mib: Int64 = 1024 * 1024
+expect(SegmentPlanner.segmentCount(forSize: 100 * mib) == 1,
+       "segments: 100 MB stays single-stream")
+expect(SegmentPlanner.segmentCount(forSize: SegmentPlanner.segmentedThreshold) == 1,
+       "segments: exactly at the threshold stays single-stream")
+expect(SegmentPlanner.segmentCount(forSize: SegmentPlanner.segmentedThreshold + 1) == 2,
+       "segments: just over the threshold gets 2")
+expect(SegmentPlanner.segmentCount(forSize: 300 * mib) == 2,
+       "segments: 300 MB gets 2")
+expect(SegmentPlanner.segmentCount(forSize: 1_409_400_960) == 3,
+       "segments: Wan VAE (1.41 GB) gets 3")
+expect(SegmentPlanner.segmentCount(forSize: 3_810_603_360) == 8,
+       "segments: Wan 5B (3.81 GB) gets 8")
+expect(SegmentPlanner.segmentCount(forSize: 7_105_348_188) == 8,
+       "segments: Juggernaut (7.1 GB) is capped at 8")
+
+let wanPlan = SegmentPlanner.plan(fileName: "wan.gguf", totalBytes: 3_810_603_360, source: .huggingFace)
+expect(wanPlan.segments.count == 8, "plan: 8 segments for the Wan 5B file")
+expect(wanPlan.segments.first?.start == 0, "plan: first segment starts at 0")
+expect(wanPlan.segments.last?.end == 3_810_603_360 - 1, "plan: last segment ends at size - 1")
+var tilesExactly = true
+for i in wanPlan.segments.indices {
+    let seg = wanPlan.segments[i]
+    if seg.length <= 0 { tilesExactly = false }
+    if i > 0, seg.start != wanPlan.segments[i - 1].end + 1 { tilesExactly = false }
+}
+expect(tilesExactly, "plan: segments tile [0, size) contiguously with no gaps or overlaps")
+expect(wanPlan.segments.reduce(0) { $0 + $1.length } == 3_810_603_360,
+       "plan: segment lengths sum to the file size")
+expect(wanPlan.sourceRaw == DownloadSource.huggingFace.rawValue,
+       "plan: the bound source is recorded in the state")
+expect(wanPlan.totalReceived == 0 && !wanPlan.isComplete,
+       "plan: a fresh state has nothing landed")
+
+// MARK: - Build 3: chunk ranges + offset resume
+
+var chunkSeg = SegmentPlan(index: 0, start: 1000, end: 1000 + 40 * mib - 1)
+let chunk1 = SegmentPlanner.nextChunk(for: chunkSeg)
+expect(chunk1?.start == 1000 && chunk1?.end == 1000 + SegmentPlanner.chunkBytes - 1,
+       "chunk: a fresh segment starts at its start, one chunk long")
+chunkSeg.received = 8 * mib
+let chunk2 = SegmentPlanner.nextChunk(for: chunkSeg)
+expect(chunk2?.start == 1000 + 8 * mib && chunk2?.end == 1000 + 8 * mib + SegmentPlanner.chunkBytes - 1,
+       "chunk: a partial segment resumes exactly at its persisted offset")
+chunkSeg.received = 40 * mib - 100
+let chunk3 = SegmentPlanner.nextChunk(for: chunkSeg)
+expect(chunk3?.start == chunkSeg.end - 99 && chunk3?.end == chunkSeg.end,
+       "chunk: the final chunk clamps to the segment end")
+chunkSeg.received = chunkSeg.length
+expect(SegmentPlanner.nextChunk(for: chunkSeg) == nil,
+       "chunk: a fully landed segment has no next chunk")
+
+// MARK: - Build 3: reconcile against on-disk parts (handover/relaunch)
+
+var recState = SegmentPlanner.plan(fileName: "x.gguf", totalBytes: 3_810_603_360, source: .hfMirror)
+recState.segments[0].received = 1000
+recState.segments[1].received = recState.segments[1].length
+let reconciled = SegmentPlanner.reconcile(
+    state: recState,
+    partSizes: [0: 400, 1: recState.segments[1].length - 5])
+expect(reconciled.segments[0].received == 400,
+       "reconcile: the offset clamps down to the part file's real size")
+expect(reconciled.segments[1].received == recState.segments[1].length - 5
+       && !reconciled.segments[1].complete,
+       "reconcile: a short part file un-completes its segment")
+let reconciledLong = SegmentPlanner.reconcile(state: recState, partSizes: [0: 5000])
+expect(reconciledLong.segments[0].received == 1000,
+       "reconcile: an over-long part does not inflate the offset (the caller truncates it)")
+
+var handState = SegmentPlanner.plan(fileName: "handover.gguf", totalBytes: 3_810_603_360, source: .hfMirror)
+handState.segments[0].received = SegmentPlanner.chunkBytes
+handState.segments[2].received = 5_000_000
+if let handData = try? JSONEncoder().encode(handState),
+   let handBack = try? JSONDecoder().decode(SegmentedFileState.self, from: handData) {
+    expect(handBack == handState, "handover: the segment state Codable round-trips exactly")
+    expect(handBack.totalReceived == SegmentPlanner.chunkBytes + 5_000_000,
+           "handover: persisted offsets survive a relaunch")
+    expect(handBack.sourceRaw == "hfMirror",
+           "handover: the bound source survives (segments never mix sources)")
+    let handRec = SegmentPlanner.reconcile(
+        state: handBack,
+        partSizes: [0: SegmentPlanner.chunkBytes, 2: 5_000_000])
+    expect(handRec.segments[0].received == SegmentPlanner.chunkBytes,
+           "handover: a landed chunk is kept after reconcile")
+    expect(SegmentPlanner.nextChunk(for: handRec.segments[0])?.start
+           == handRec.segments[0].start + SegmentPlanner.chunkBytes,
+           "handover: the resume Range starts exactly at the persisted offset")
+} else {
+    expect(false, "handover: the segment state Codable round-trips exactly")
+}
+
+// MARK: - Build 3: 200-instead-of-206 fallback signal + resume-blob rule
+
+expect(SegmentPlanner.rangeWasIgnored(expectedToReceive: 3_810_603_360,
+                                      chunkLength: SegmentPlanner.chunkBytes),
+       "fallback: a whole-file expectation means the Range was ignored (200)")
+expect(!SegmentPlanner.rangeWasIgnored(expectedToReceive: SegmentPlanner.chunkBytes,
+                                       chunkLength: SegmentPlanner.chunkBytes),
+       "fallback: an exact chunk expectation is a true 206")
+
+expect(SegmentPlanner.shouldFinishViaResumeBlob(bytesWritten: 2_000_000_000, totalBytes: 3_810_603_360),
+       "blob: over half of a big file finishes via the resume blob")
+expect(SegmentPlanner.shouldFinishViaResumeBlob(bytesWritten: 1_905_301_680, totalBytes: 3_810_603_360),
+       "blob: exactly half finishes via the resume blob")
+expect(!SegmentPlanner.shouldFinishViaResumeBlob(bytesWritten: 1_000_000_000, totalBytes: 3_810_603_360),
+       "blob: a quarter of a big file restarts segmented")
+expect(!SegmentPlanner.shouldFinishViaResumeBlob(bytesWritten: 150_000_000, totalBytes: 200_000_000),
+       "blob: below-threshold files never take the blob shortcut")
+expect(!SegmentPlanner.shouldFinishViaResumeBlob(bytesWritten: 0, totalBytes: 3_810_603_360),
+       "blob: zero bytes never resumes")
+
+// MARK: - Build 3: assembly byte-identity on synthetic files
+
+let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("rs-seg-test-\(UUID().uuidString)")
+try? FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+var segPayload = Data()
+var rngState: UInt64 = 0x1234_5678_9abc_def0
+for _ in 0..<300_000 {
+    rngState = rngState &* 6364136223846793005 &+ 1442695040888963407
+    segPayload.append(UInt8(truncatingIfNeeded: rngState >> 33))
+}
+let third = segPayload.count / 3
+let manualState = SegmentedFileState(
+    fileName: "synthetic.bin", totalBytes: Int64(segPayload.count), sourceRaw: "huggingFace",
+    segments: [
+        SegmentPlan(index: 0, start: 0, end: Int64(third) - 1,
+                    received: Int64(third), complete: true),
+        SegmentPlan(index: 1, start: Int64(third), end: Int64(2 * third) - 1,
+                    received: Int64(third), complete: true),
+        SegmentPlan(index: 2, start: Int64(2 * third), end: Int64(segPayload.count) - 1,
+                    received: Int64(segPayload.count - 2 * third), complete: true),
+    ])
+for seg in manualState.segments {
+    try? segPayload.subdata(in: Int(seg.start)..<(Int(seg.end) + 1))
+        .write(to: tmpRoot.appendingPathComponent("seg-\(seg.index).part"))
+}
+let assembledURL = tmpRoot.appendingPathComponent("assembled.bin")
+let partOf = { (i: Int) in tmpRoot.appendingPathComponent("seg-\(i).part") }
+let assembledCount = try? SegmentAssembler.assemble(state: manualState, partURL: partOf, into: assembledURL)
+expect(assembledCount == Int64(segPayload.count), "assembly: the byte count matches")
+expect((try? Data(contentsOf: assembledURL)) == segPayload,
+       "assembly: the assembled bytes are identical to the original segPayload")
+
+try? FileManager.default.removeItem(at: partOf(1))
+do {
+    _ = try SegmentAssembler.assemble(state: manualState, partURL: partOf, into: assembledURL)
+    expect(false, "assembly: a missing part throws")
+} catch let failure as SegmentAssembler.AssemblyFailure {
+    expect(failure == .missingPart(segment: 1), "assembly: a missing part throws .missingPart(1)")
+} catch {
+    expect(false, "assembly: a missing part throws .missingPart(1)")
+}
+
+try? segPayload.subdata(in: Int(manualState.segments[1].start)..<(Int(manualState.segments[1].start) + 10))
+    .write(to: partOf(1))
+do {
+    _ = try SegmentAssembler.assemble(state: manualState, partURL: partOf, into: assembledURL)
+    expect(false, "assembly: a short part throws")
+} catch let failure as SegmentAssembler.AssemblyFailure {
+    expect(failure == .shortPart(segment: 1, expected: manualState.segments[1].length, actual: 10),
+           "assembly: a short part throws .shortPart with exact sizes")
+} catch {
+    expect(false, "assembly: a short part throws .shortPart with exact sizes")
+}
+
+let chunkA = tmpRoot.appendingPathComponent("chunkA.bin")
+let chunkB = tmpRoot.appendingPathComponent("chunkB.bin")
+let appendPart = tmpRoot.appendingPathComponent("append.part")
+try? Data([1, 2, 3]).write(to: chunkA)
+try? Data([4, 5]).write(to: chunkB)
+let appended1 = try? SegmentAssembler.appendContents(of: chunkA, to: appendPart)
+let appended2 = try? SegmentAssembler.appendContents(of: chunkB, to: appendPart)
+expect(appended1 == 3 && appended2 == 2, "append: returns the bytes appended per chunk")
+expect((try? Data(contentsOf: appendPart)) == Data([1, 2, 3, 4, 5]),
+       "append: a part file accumulates its chunks in order")
+try? FileManager.default.removeItem(at: tmpRoot)
+
+// MARK: - Build 3: the honest probe meter
+
+func probeSample(_ bytes: Int64, _ t: TimeInterval) -> ProbeMeter.Sample {
+    ProbeMeter.Sample(bytes: bytes, at: Date(timeIntervalSince1970: t))
+}
+let steady = [probeSample(0, 0), probeSample(2_000_000, 1),
+              probeSample(4_000_000, 2), probeSample(6_000_000, 3)]
+expect(abs(ProbeMeter.sustainedSpeed(samples: steady) - 2_000_000) < 1,
+       "probe: a constant stream measures its true rate")
+let bursty = [probeSample(0, 0), probeSample(5_000_000, 0.1),
+              probeSample(7_000_000, 1.1), probeSample(9_000_000, 2.1)]
+let burstySpeed = ProbeMeter.sustainedSpeed(samples: bursty)
+expect(abs(burstySpeed - 2_000_000) < 1,
+       "probe: the warm-up burst is discarded and the sustained rate is measured")
+expect(abs(9_000_000.0 / 2.1 - burstySpeed) > 1_000_000,
+       "probe: the sustained rate differs from the naive whole-sample average")
+expect(ProbeMeter.sustainedSpeed(samples: [probeSample(0, 0), probeSample(500_000, 1)]) == -1,
+       "probe: a sample that never crosses warm-up is unusable")
+expect(ProbeMeter.sustainedSpeed(samples: []) == -1,
+       "probe: no samples is unusable")
+expect(ProbeMeter.sustainedSpeed(samples: [probeSample(0, 0), probeSample(2_000_000, 0.6),
+                                           probeSample(2_100_000, 0.7)]) == -1,
+       "probe: a sub-0.25 s window is unusable")
+let byteCapSamples = [probeSample(0, 0), probeSample(2_000_000, 1),
+                      probeSample(2_000_000 + ProbeMeter.maxMeasureBytes, 3)]
+expect(ProbeMeter.shouldStop(samples: byteCapSamples, now: Date(timeIntervalSince1970: 3)),
+       "probe: stops at the measured-byte cap")
+let timeCapSamples = [probeSample(0, 0), probeSample(2_000_000, 1),
+                      probeSample(3_000_000, 1 + ProbeMeter.maxMeasureSeconds)]
+expect(ProbeMeter.shouldStop(samples: timeCapSamples, now: Date(timeIntervalSince1970: 7)),
+       "probe: stops at the measured-time cap")
+expect(ProbeMeter.shouldStop(samples: [probeSample(0, 0), probeSample(10, 29)],
+                             now: Date(timeIntervalSince1970: ProbeMeter.hardTimeoutSeconds)),
+       "probe: the hard timeout stops a stalled probe")
+expect(!ProbeMeter.shouldStop(samples: steady, now: Date(timeIntervalSince1970: 3)),
+       "probe: does not stop mid-measurement")
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)
