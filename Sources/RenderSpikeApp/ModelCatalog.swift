@@ -222,4 +222,80 @@ enum ModelCatalog {
         f.countStyle = .file
         return f.string(fromByteCount: bytes)
     }
+
+    // MARK: - File inspection + streamed copying (pure — host-tested)
+
+    /// Header validation: safetensors files start with an 8-byte
+    /// little-endian JSON header length followed by a JSON object;
+    /// GGUF files start with the "GGUF" magic. Anything else is not
+    /// a model file we can use. Reads ONLY the length prefix + the
+    /// header bytes — never the whole file (a checkpoint is ~7 GB).
+    static func headerProblem(at url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "file cannot be opened" }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 8), head.count == 8 else { return "file is too small" }
+        let bytes = [UInt8](head)
+        if bytes[0] == 0x47, bytes[1] == 0x47, bytes[2] == 0x55, bytes[3] == 0x46 { return nil } // "GGUF"
+        var headerLen: UInt64 = 0
+        for i in 0..<8 { headerLen |= UInt64(bytes[i]) << (8 * i) }
+        guard headerLen > 0, headerLen < 512 * 1024 * 1024 else { return "safetensors header length is implausible" }
+        guard let jsonData = try? handle.read(upToCount: Int(headerLen)), jsonData.count == Int(headerLen) else {
+            return "safetensors header is truncated"
+        }
+        guard (try? JSONSerialization.jsonObject(with: jsonData)) is [String: Any] else {
+            return "safetensors header is not valid JSON"
+        }
+        return nil
+    }
+
+    /// Copy a file in 1 MiB chunks — constant memory regardless of
+    /// file size — reporting cumulative progress; the progress
+    /// closure returns false to cancel. Returns the total bytes
+    /// copied. Throws StreamCopyFailure naming the step that failed
+    /// so callers can show the actual failure, never a bare
+    /// "import failed".
+    static func streamCopy(from source: URL, to destination: URL,
+                           progress: @Sendable (Int64) -> Bool) throws -> Int64 {
+        guard let input = try? FileHandle(forReadingFrom: source) else {
+            throw StreamCopyFailure(step: .openSource, bytesWritten: 0, underlying: nil)
+        }
+        defer { try? input.close() }
+        try? FileManager.default.removeItem(at: destination)
+        _ = FileManager.default.createFile(atPath: destination.path, contents: nil)
+        guard let output = try? FileHandle(forWritingTo: destination) else {
+            throw StreamCopyFailure(step: .createDestination, bytesWritten: 0, underlying: nil)
+        }
+        defer { try? output.close() }
+        var total: Int64 = 0
+        while true {
+            let chunk: Data
+            do {
+                chunk = try input.read(upToCount: 1 << 20) ?? Data()
+            } catch {
+                throw StreamCopyFailure(step: .read, bytesWritten: total, underlying: error)
+            }
+            if chunk.isEmpty { break }
+            do {
+                try output.write(contentsOf: chunk)
+            } catch {
+                throw StreamCopyFailure(step: .write, bytesWritten: total, underlying: error)
+            }
+            total += Int64(chunk.count)
+            if !progress(total) {
+                throw StreamCopyFailure(step: .cancelled, bytesWritten: total, underlying: nil)
+            }
+        }
+        return total
+    }
+}
+
+/// Which step of a streamed copy failed, so the import UI can name
+/// the actual failure (André's standing no-silent-no-ops rule).
+struct StreamCopyFailure: Error {
+    enum Step: String {
+        case openSource, createDestination, read, write, cancelled
+    }
+    var step: Step
+    var bytesWritten: Int64
+    var underlying: Error?
 }

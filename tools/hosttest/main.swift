@@ -1,8 +1,11 @@
 import Foundation
 
-// Host tests for RenderSpike's pure logic (ModelCatalog): storage
-// preflight shortfall maths + catalogue integrity. Run with:
-//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift tools/host-test-main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
+// Host tests for RenderSpike's pure logic (ModelCatalog +
+// DownloadSource): storage preflight shortfall maths, catalogue
+// integrity, the safetensors/GGUF header check and streamed copy
+// behind Files import, and the fastest-source race decisions.
+// Run with:
+//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
 // Exits non-zero on the first failed expectation.
 
 var failures = 0
@@ -59,6 +62,133 @@ expect(ModelCatalog.file(named: "Wan2.2-TI2V-5B-Q5_K_M.gguf") != nil,
        "file lookup by publisher file name works")
 expect(ModelCatalog.entry(containingFile: "wan2.2_vae.safetensors")?.id == "wan22-ti2v-5b",
        "entry lookup by file works")
+
+// MARK: - Header check (the Files-import validation path)
+
+let tmp = FileManager.default.temporaryDirectory
+    .appendingPathComponent("rs-hosttest-\(UUID().uuidString)", isDirectory: true)
+try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tmp) }
+
+func writeTemp(_ name: String, _ data: Data) -> URL {
+    let url = tmp.appendingPathComponent(name)
+    try! data.write(to: url)
+    return url
+}
+
+// A minimal valid safetensors file: 8-byte LE header length, a
+// JSON header, then payload bytes.
+var stJSON = Data(#"{"__metadata__":{"format":"pt"},"model.weight":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}}"#.utf8)
+var stData = Data()
+var stLen = UInt64(stJSON.count)
+for i in 0..<8 { stData.append(UInt8((stLen >> (8 * i)) & 0xff)) }
+stData.append(stJSON)
+stData.append(Data([0, 0, 0, 0]))
+let stURL = writeTemp("ok.safetensors", stData)
+expect(ModelCatalog.headerProblem(at: stURL) == nil,
+       "valid safetensors header passes")
+
+var ggufData = Data("GGUF".utf8)
+ggufData.append(Data(repeating: 0, count: 64))
+let ggufURL = writeTemp("ok.gguf", ggufData)
+expect(ModelCatalog.headerProblem(at: ggufURL) == nil,
+       "GGUF magic passes")
+
+let tinyURL = writeTemp("tiny.safetensors", Data([1, 2, 3]))
+expect(ModelCatalog.headerProblem(at: tinyURL) != nil,
+       "3-byte file rejected by header check")
+
+var badLenData = Data()
+for _ in 0..<8 { badLenData.append(0xff) }
+badLenData.append(Data(repeating: 0, count: 32))
+let badLenURL = writeTemp("badlen.safetensors", badLenData)
+expect(ModelCatalog.headerProblem(at: badLenURL) != nil,
+       "implausible safetensors header length rejected")
+
+var truncData = Data()
+var truncLen = UInt64(100)
+for i in 0..<8 { truncData.append(UInt8((truncLen >> (8 * i)) & 0xff)) }
+truncData.append(Data(#"{"a":1}"#.utf8)) // header promises 100 bytes, gives 6
+let truncURL = writeTemp("trunc.safetensors", truncData)
+expect(ModelCatalog.headerProblem(at: truncURL) != nil,
+       "truncated safetensors header rejected")
+
+expect(ModelCatalog.headerProblem(at: tmp.appendingPathComponent("missing.safetensors")) != nil,
+       "missing file rejected by header check")
+
+// MARK: - Streamed copy (the import copy path)
+
+var payload = Data()
+payload.reserveCapacity(3 * 1024 * 1024)
+for i in 0..<(3 * 1024 * 1024) { payload.append(UInt8(i % 251)) }
+let copySrc = writeTemp("copy-src.bin", payload)
+let copyDst = tmp.appendingPathComponent("copy-dst.bin")
+var lastProgress: Int64 = -1
+let copied = try! ModelCatalog.streamCopy(from: copySrc, to: copyDst) { bytes in
+    lastProgress = bytes
+    return true
+}
+expect(copied == Int64(payload.count), "streamCopy copies every byte (got \(copied))")
+expect(lastProgress == Int64(payload.count), "streamCopy progress ends at the total")
+expect((try! Data(contentsOf: copyDst)) == payload, "streamCopy output is byte-identical")
+
+do {
+    _ = try ModelCatalog.streamCopy(from: tmp.appendingPathComponent("nope.bin"),
+                                    to: tmp.appendingPathComponent("never.bin")) { _ in true }
+    expect(false, "streamCopy of a missing source throws")
+} catch let failure as StreamCopyFailure {
+    expect(failure.step == .openSource, "streamCopy missing source -> .openSource (got \(failure.step))")
+} catch {
+    expect(false, "streamCopy missing source throws StreamCopyFailure")
+}
+
+do {
+    _ = try ModelCatalog.streamCopy(from: copySrc, to: tmp.appendingPathComponent("cancelled.bin")) { _ in false }
+    expect(false, "streamCopy cancelled by progress closure throws")
+} catch let failure as StreamCopyFailure {
+    expect(failure.step == .cancelled, "streamCopy cancel -> .cancelled (got \(failure.step))")
+} catch {
+    expect(false, "streamCopy cancel throws StreamCopyFailure")
+}
+
+// MARK: - Fastest-source racing (pure decisions)
+
+let jug = ModelCatalog.entry(id: "juggernaut-xl-v9")!.files[0]
+expect(DownloadSource.huggingFace.url(for: jug)?.host == "huggingface.co",
+       "HF source keeps the catalogue host")
+expect(DownloadSource.hfMirror.url(for: jug)?.host == "hf-mirror.com",
+       "mirror source rewrites the host")
+expect(DownloadSource.hfMirror.url(for: jug)?.path == DownloadSource.huggingFace.url(for: jug)?.path,
+       "mirror URL keeps the HF path 1:1")
+expect(DownloadSource.source(for: DownloadSource.hfMirror.url(for: jug)) == .hfMirror,
+       "source(for:) recognises the mirror")
+expect(DownloadSource.source(for: jug.url) == .huggingFace,
+       "source(for:) recognises HF")
+
+expect(SourceRacer.pickWinner([.huggingFace: 5_000_000, .hfMirror: 9_000_000]) == .hfMirror,
+       "race: faster mirror wins")
+expect(SourceRacer.pickWinner([.huggingFace: 9_000_000, .hfMirror: 5_000_000]) == .huggingFace,
+       "race: faster HF wins")
+expect(SourceRacer.pickWinner([.huggingFace: -1, .hfMirror: -1]) == .huggingFace,
+       "race: all probes failed -> HF default")
+expect(SourceRacer.pickWinner([.huggingFace: -1, .hfMirror: 3_000_000]) == .hfMirror,
+       "race: failed probe is excluded by measurement")
+expect(SourceRacer.pickWinner([.huggingFace: 4_000_000, .hfMirror: 4_000_000]) == .huggingFace,
+       "race: tie keeps HF")
+
+expect(SourceRacer.canUseResume(resumeSourceRaw: nil, current: .huggingFace),
+       "resume: pre-Build 2 blob (nil provenance) resumes on HF")
+expect(!SourceRacer.canUseResume(resumeSourceRaw: nil, current: .hfMirror),
+       "resume: pre-Build 2 blob does NOT resume on the mirror")
+expect(SourceRacer.canUseResume(resumeSourceRaw: "hfMirror", current: .hfMirror),
+       "resume: mirror blob resumes on the mirror")
+expect(!SourceRacer.canUseResume(resumeSourceRaw: "huggingFace", current: .hfMirror),
+       "resume: HF blob does NOT resume on the mirror")
+
+expect(SourceRaceResult.formatSpeed(8_400_000) == "8.4 MB/s", "speed formats as MB/s")
+expect(SourceRaceResult.formatSpeed(-1) == "—", "unmeasured speed formats as —")
+expect(DownloadSourcePreference.auto.forcedSource == nil, "Auto preference forces nothing")
+expect(DownloadSourcePreference.hfMirror.forcedSource == .hfMirror, "Mirror preference pins the mirror")
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

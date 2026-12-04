@@ -5,8 +5,16 @@ struct ModelsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var storageAlert: String?
     @State private var importSpec: ModelFileSpec?
+    /// The spec the picker was opened for, captured at tap time.
+    /// Build 1's result handler read `importSpec` — the same state
+    /// the presentation Binding clears when the sheet dismisses —
+    /// so a dismissal that won the race made the import a silent
+    /// no-op. The handler reads THIS copy instead, and says so if
+    /// it is somehow missing.
+    @State private var pendingImportSpec: ModelFileSpec?
     @State private var showLoRAImporter = false
     @State private var importError: String?
+    @State private var sourcePreference: DownloadSourcePreference = SourceRacer.preference()
 
     var body: some View {
         NavigationStack {
@@ -27,6 +35,26 @@ struct ModelsView: View {
                             .font(.footnote)
                     }
                 }
+                Section {
+                    Picker("Source", selection: $sourcePreference) {
+                        ForEach(DownloadSourcePreference.allCases, id: \.self) { pref in
+                            Text(pref.label).tag(pref)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: sourcePreference) { _, newValue in
+                        SourceRacer.setPreference(newValue)
+                    }
+                    if let sourceRaceLine {
+                        Text(sourceRaceLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Download source")
+                } footer: {
+                    Text("Auto races huggingface.co against its mirror hf-mirror.com with a real 8 MB sample when a download starts, and uses the faster one on this network. A pinned source applies from the next file; a download already running keeps its source.")
+                }
                 ForEach(ModelCatalog.entries) { entry in
                     Section {
                         if entry.kind == .loraSlot {
@@ -34,7 +62,7 @@ struct ModelsView: View {
                         } else {
                             ForEach(entry.files, id: \.fileName) { spec in
                                 FileRow(spec: spec,
-                                        onImport: { importSpec = spec })
+                                        onImport: { importSpec = spec; pendingImportSpec = spec })
                             }
                             entryActions(entry)
                         }
@@ -66,8 +94,16 @@ struct ModelsView: View {
                 get: { importSpec != nil },
                 set: { if !$0 { importSpec = nil } }
             ), allowedContentTypes: [.data]) { result in
-                guard let spec = importSpec else { return }
-                importSpec = nil
+                // Read the tap-time copy, NOT importSpec: the
+                // presentation Binding above clears importSpec on
+                // dismissal, and reading it here made imports
+                // silently do nothing (Build 1 bug).
+                let spec = pendingImportSpec
+                pendingImportSpec = nil
+                guard let spec else {
+                    importError = "That import lost track of which model the file belongs to — tap “Import from Files” for the model again."
+                    return
+                }
                 handleImport(result, spec: spec)
             }
             .fileImporter(isPresented: $showLoRAImporter, allowedContentTypes: [.data]) { result in
@@ -111,7 +147,7 @@ struct ModelsView: View {
         let downloadable = entry.files.contains { $0.url != nil && ModelCatalog.status(of: $0) != .verified }
         let anyActive = entry.files.contains {
             let s = model.downloadStates[$0.fileName]?.status
-            return s == .downloading || s == .verifying || s == .queued
+            return s == .downloading || s == .verifying || s == .queued || s == .importing
         }
         if ready {
             Label("Ready", systemImage: "checkmark.circle.fill")
@@ -143,6 +179,26 @@ struct ModelsView: View {
 
     // MARK: - Actions
 
+    /// "Fastest measured: hf-mirror.com · 8.4 MB/s · HF 2.1 MB/s ·
+    /// Mirror 8.4 MB/s" — the race winner and BOTH probe speeds,
+    /// shown only when a measurement actually exists.
+    private var sourceRaceLine: String? {
+        let lastRace = Downloader.shared.lastRaceSnapshot()
+        let display = SourceRacer.displayState(lastRace: lastRace)
+        let probes = SourceRacer.probeSpeeds()
+        var parts: [String] = []
+        if lastRace != nil || SourceRacer.persistedWinner() != nil {
+            parts.append("Fastest measured: \(display.source.label)")
+            if display.bytesPerSecond > 0 {
+                parts.append(SourceRaceResult.formatSpeed(display.bytesPerSecond))
+            }
+        }
+        if probes.hf > 0 || probes.mirror > 0 {
+            parts.append("HF \(SourceRaceResult.formatSpeed(probes.hf)) · Mirror \(SourceRaceResult.formatSpeed(probes.mirror))")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     private func requestDownload(_ entry: ModelEntry) {
         let needed = ModelCatalog.bytesStillNeeded(for: entry)
         let free = ModelCatalog.freeDiskBytes()
@@ -165,11 +221,13 @@ struct ModelsView: View {
     private func handleLoRAImport(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            switch Downloader.shared.installLoRA(imported: url) {
-            case .success:
-                model.refreshLoRAs()
-            case .failure(let error):
-                importError = error.localizedDescription
+            Downloader.shared.installLoRA(imported: url) { result in
+                switch result {
+                case .success:
+                    model.refreshLoRAs()
+                case .failure(let error):
+                    importError = error.localizedDescription
+                }
             }
         case .failure(let error):
             importError = error.localizedDescription
@@ -201,8 +259,8 @@ private struct FileRow: View {
     private var statusBadge: some View {
         let fileStatus = ModelCatalog.status(of: spec)
         let live = model.downloadStates[spec.fileName]
-        if let live, live.status == .downloading || live.status == .verifying {
-            Text(live.status == .downloading ? "Downloading" : "Verifying")
+        if let live, live.status == .downloading || live.status == .verifying || live.status == .importing {
+            Text(live.status == .downloading ? "Downloading" : live.status == .verifying ? "Verifying" : "Importing")
                 .font(.caption).foregroundStyle(.blue)
         } else if fileStatus == .verified {
             Label("Ready", systemImage: "checkmark.circle.fill")
@@ -224,7 +282,15 @@ private struct FileRow: View {
             switch live.status {
             case .downloading:
                 ProgressView(value: live.fraction)
-                Text("\(ModelCatalog.humanBytes(live.bytesWritten)) of \(ModelCatalog.humanBytes(live.totalBytes)) · \(Int(live.fraction * 100))% · \(Int(live.elapsed))s")
+                Text(downloadDetail(live))
+                    .font(.caption).foregroundStyle(.secondary)
+            case .importing:
+                if live.totalBytes > 0 {
+                    ProgressView(value: min(1.0, Double(live.bytesWritten) / Double(live.totalBytes)))
+                } else {
+                    ProgressView()
+                }
+                Text("Copying from Files — \(ModelCatalog.humanBytes(live.bytesWritten)) of \(ModelCatalog.humanBytes(live.totalBytes))")
                     .font(.caption).foregroundStyle(.secondary)
             case .verifying:
                 ProgressView(value: live.verifyFraction)
@@ -269,5 +335,33 @@ private struct FileRow: View {
                 }
             }
         }
+    }
+
+    /// "3.2 GB of 7.1 GB · 45% · 8.4 MB/s · ~8 min left · via
+    /// hf-mirror.com · 120s elapsed" — speed, ETA and source only
+    /// appear once they are actually measured.
+    private func downloadDetail(_ live: Downloader.State) -> String {
+        var parts = [
+            "\(ModelCatalog.humanBytes(live.bytesWritten)) of \(ModelCatalog.humanBytes(live.totalBytes))",
+            "\(Int(live.fraction * 100))%",
+        ]
+        if live.bytesPerSecond > 0 {
+            parts.append(SourceRaceResult.formatSpeed(live.bytesPerSecond))
+            if live.totalBytes > live.bytesWritten {
+                let eta = Double(live.totalBytes - live.bytesWritten) / live.bytesPerSecond
+                parts.append("~\(formatETA(eta)) left")
+            }
+        }
+        if let source = live.sourceLabel {
+            parts.append("via \(source)")
+        }
+        parts.append("\(Int(live.elapsed))s elapsed")
+        return parts.joined(separator: " · ")
+    }
+
+    private func formatETA(_ seconds: Double) -> String {
+        if seconds < 90 { return "\(Int(seconds.rounded()))s" }
+        if seconds < 5400 { return "\(Int((seconds / 60).rounded())) min" }
+        return String(format: "%.1f h", seconds / 3600)
     }
 }

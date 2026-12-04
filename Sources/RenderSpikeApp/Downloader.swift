@@ -11,11 +11,20 @@ import CryptoKit
 /// - The queue is persisted (Models/download-state.json) and
 ///   re-enqueued on launch; resume blobs are persisted per file and
 ///   cleared whenever a failure produces none.
-/// - A 1-hour resource timeout bounds a single transfer (the only
+/// - A 6-hour resource timeout bounds a single transfer (the only
 ///   stall guard that works while the app is suspended — the system
-///   owns the task then), plus a 120 s no-progress watchdog while
-///   the app is active that cancels WITH resume data and fails
-///   openly with the last known stage.
+///   owns the task then; Build 1's 1 h cap killed healthy 7 GB
+///   transfers on slow links), plus a no-progress watchdog while
+///   the app is active that reads the task's OWN byte counter
+///   (delegate callbacks are coalesced by the system, so callback
+///   silence is not stall evidence) and cancels WITH resume data
+///   after 300 s of zero byte movement, failing openly.
+/// - Fastest-source racing (SongSpike Build 10 pattern): in Auto
+///   mode the first download of a process races huggingface.co
+///   against hf-mirror.com with a real ~8 MB sample and downloads
+///   from the winner; the winner + measured speeds show in the
+///   UI, with a manual Auto / HF / Mirror override. Resume data
+///   is bound to the source it was captured from.
 /// - Completed transfers land as Models/<name>.verifying and are
 ///   verified from there: header parse (safetensors JSON header /
 ///   GGUF magic) + streaming SHA-256 through one reusable 1 MiB
@@ -29,7 +38,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     static let sessionIdentifier = "com.andrepato.renderspike.downloads"
 
     enum Status: Equatable, Sendable {
-        case queued, downloading, verifying, paused, complete
+        case queued, downloading, importing, verifying, paused, complete
         case failed(String)
     }
 
@@ -39,6 +48,12 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         var totalBytes: Int64 = -1
         var startedAt: Date = Date()
         var status: Status = .queued
+        /// Host the active/last transfer is served from
+        /// ("huggingface.co" / "hf-mirror.com"), for the UI.
+        var sourceLabel: String?
+        /// Smoothed live throughput of the active transfer
+        /// (bytes/second, 0 = not measured yet), for speed + ETA.
+        var bytesPerSecond: Double = 0
         var verifiedBytes: Int64 = 0
         var verifyStartedAt: Date?
         var fraction: Double {
@@ -59,7 +74,20 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     private var queue: [ModelFileSpec] = []
     private var activeFile: String?
     private var activeTask: URLSessionDownloadTask?
-    private var lastProgressAt: [String: Date] = [:]
+    /// Watchdog ground truth: the active task's own byte counter
+    /// at the last tick, and when it last moved.
+    private var lastReceived: [String: Int64] = [:]
+    private var lastMovementAt: [String: Date] = [:]
+    /// Source each file's live/last task was created from (resume
+    /// data provenance) and the fastest-source race state.
+    private var fileSource: [String: DownloadSource] = [:]
+    private var raceInFlight = false
+    private var lastRace: SourceRaceResult?
+    /// Live-throughput sampler for the progress callback.
+    private var speedSamples: [String: (bytes: Int64, at: Date, speed: Double)] = [:]
+    /// Files-import copies run here, never on the caller's thread.
+    private let importQueue = DispatchQueue(label: "renderspike.import", qos: .userInitiated)
+    private var importJobs: [String: ImportJob] = [:]
     private var persistedQueueNames: [String] = []
     private var backgroundCompletionHandler: (() -> Void)?
     private var session: URLSession!
@@ -90,6 +118,26 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent(name + ".resume")
     }
+
+    /// Sidecar recording which source a resume blob was captured
+    /// from — resume data is only valid for that source.
+    private func resumeSourceURL(for name: String) -> URL {
+        resumeURL(for: name).appendingPathExtension("source")
+    }
+
+    private func storeResume(_ data: Data, for name: String) {
+        try? data.write(to: resumeURL(for: name), options: [.atomic])
+        let source = lock.withLock { fileSource[name] } ?? .huggingFace
+        try? (source.rawValue + "\n").write(to: resumeSourceURL(for: name), atomically: true, encoding: .utf8)
+    }
+
+    private func clearResume(for name: String) {
+        try? FileManager.default.removeItem(at: resumeURL(for: name))
+        try? FileManager.default.removeItem(at: resumeSourceURL(for: name))
+    }
+
+    /// The fastest-source race result of this process (UI display).
+    func lastRaceSnapshot() -> SourceRaceResult? { lock.withLock { lastRace } }
 
     private func loadPersisted() {
         guard let data = try? Data(contentsOf: stateFileURL),
@@ -155,8 +203,17 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         // SiteSpike lesson: the default (false) lets the system park
         // tasks indefinitely on constrained networks.
         config.allowsConstrainedNetworkAccess = true
-        // The suspended-app stall guard: bounds one transfer at 1 h.
-        config.timeoutIntervalForResource = 3600
+        // Wait for connectivity instead of erroring a task when the
+        // network drops mid-transfer.
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 4
+        // The suspended-app stall guard. Build 1's 1 h cap killed
+        // healthy transfers of the 7 GB-class files in this
+        // catalogue on slow links (a 7.1 GB file needs >1 h below
+        // ~2 MB/s); 6 h bounds a single transfer while the
+        // active-app watchdog + user cancel remain the stall
+        // guards.
+        config.timeoutIntervalForResource = 21600
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         loadPersisted()
         cleanOrphanedTempFiles()
@@ -175,7 +232,11 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
                 if let downloadTask = task as? URLSessionDownloadTask {
                     self.activeFile = name
                     self.activeTask = downloadTask
-                    self.lastProgressAt[name] = Date()
+                    let source = DownloadSource.source(for: downloadTask.currentRequest?.url) ?? .huggingFace
+                    self.fileSource[name] = source
+                    self.states[name]?.sourceLabel = source.label
+                    self.lastReceived[name] = downloadTask.countOfBytesReceived
+                    self.lastMovementAt[name] = Date()
                     adoptedName = name
                 }
             }
@@ -193,7 +254,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         // beyond stale resume blobs for files that are now verified.
         for entry in ModelCatalog.entries {
             for spec in entry.files where ModelCatalog.status(of: spec) == .verified {
-                try? FileManager.default.removeItem(at: resumeURL(for: spec.fileName))
+                clearResume(for: spec.fileName)
             }
         }
     }
@@ -242,8 +303,13 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         pumpQueue()
     }
 
-    /// Cancel the active download of one file (keeps resume data).
+    /// Cancel the active download of one file (keeps resume data),
+    /// or an in-flight Files import of it.
     func cancel(fileName: String) {
+        if let job = lock.withLock({ importJobs[fileName] }) {
+            job.cancel()
+            return
+        }
         let task: URLSessionDownloadTask? = lock.withLock {
             activeFile == fileName ? activeTask : nil
         }
@@ -260,7 +326,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         task.cancel(byProducingResumeData: { [weak self] resumeData in
             guard let self else { return }
             if let resumeData {
-                try? resumeData.write(to: self.resumeURL(for: fileName), options: [.atomic])
+                self.storeResume(resumeData, for: fileName)
             }
             self.lock.withLock {
                 self.states[fileName]?.status = .paused
@@ -277,42 +343,143 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     /// copy it to the staging name and run the same header + hash
     /// pipeline as a download, so an import can never smuggle in a
     /// corrupt file.
+    ///
+    /// Build 2 fix — Build 1 ran the whole copy SYNCHRONOUSLY on
+    /// the caller's (main) thread via FileManager.copyItem: a
+    /// ~6.94 GB LUSTIFY import froze the UI for the entire copy
+    /// with no progress and no way out, so the import never
+    /// completed. The copy now runs on the import queue as a
+    /// chunked stream with progress, holds the security-scoped
+    /// access for its whole duration, is preceded by a storage
+    /// preflight with an exact shortfall, and every failure names
+    /// the step that failed.
     func verifyAndInstall(imported url: URL, spec: ModelFileSpec) {
-        let staging = ModelCatalog.stagingURL(forFile: spec.fileName)
+        let name = spec.fileName
+        let job = ImportJob()
+        lock.withLock {
+            importJobs[name] = job
+            states[name] = State(fileName: name, totalBytes: spec.size, status: .importing)
+        }
+        notify(name, force: true)
+        importQueue.async { [weak self] in
+            self?.runImport(url: url, spec: spec, job: job)
+        }
+    }
+
+    private func runImport(url: URL, spec: ModelFileSpec, job: ImportJob) {
+        let name = spec.fileName
+        let staging = ModelCatalog.stagingURL(forFile: name)
+        defer { lock.withLock { importJobs.removeValue(forKey: name) } }
+        let pickedName = url.lastPathComponent
+        // Security-scoped access is held for the WHOLE import —
+        // it must span the async copy, not just this call.
         let accessible = url.startAccessingSecurityScopedResource()
         defer { if accessible { url.stopAccessingSecurityScopedResource() } }
-        do {
-            try? FileManager.default.removeItem(at: staging)
-            try FileManager.default.copyItem(at: url, to: staging)
-        } catch {
-            lock.withLock {
-                states[spec.fileName] = State(fileName: spec.fileName, totalBytes: spec.size,
-                                              status: .failed("Import failed: \(error.localizedDescription)"))
+        // Size first: it proves the picked file can be stat'ed
+        // under the scope before a long copy starts, and it feeds
+        // the storage preflight + the progress total.
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init) ?? -1
+        if size > 0 {
+            lock.withLock { states[name]?.totalBytes = size }
+            notify(name)
+            let free = ModelCatalog.freeDiskBytes()
+            if let deficit = ModelCatalog.shortfall(needed: size, free: free) {
+                failImport(name, "Not enough storage to import \(pickedName): the file is \(ModelCatalog.humanBytes(size)) and the app keeps a \(ModelCatalog.humanBytes(ModelCatalog.workingMarginBytes)) safety margin, but only \(ModelCatalog.humanBytes(free)) is free — free up at least \(ModelCatalog.humanBytes(deficit)) more, then import again.")
+                return
             }
-            notify(spec.fileName, force: true)
+        }
+        do {
+            _ = try ModelCatalog.streamCopy(from: url, to: staging) { [weak self] bytes in
+                if job.isCancelled { return false }
+                guard let self else { return false }
+                self.lock.withLock { self.states[name]?.bytesWritten = bytes }
+                self.notify(name)
+                return true
+            }
+        } catch let failure as StreamCopyFailure {
+            try? FileManager.default.removeItem(at: staging)
+            failImport(name, Self.plainImportError(pickedName: pickedName, failure: failure))
+            return
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            failImport(name, "Import of \(pickedName) failed: \(error.localizedDescription)")
+            return
+        }
+        if job.isCancelled {
+            try? FileManager.default.removeItem(at: staging)
+            failImport(name, "Import of \(pickedName) was cancelled — nothing was installed.")
             return
         }
         beginVerify(spec: spec)
     }
 
+    /// Plain-language import failure naming the step that failed.
+    static func plainImportError(pickedName: String, failure: StreamCopyFailure) -> String {
+        switch failure.step {
+        case .cancelled:
+            return "Import of \(pickedName) was cancelled — nothing was installed."
+        case .openSource:
+            return "Could not open \(pickedName) in Files. If it is an iCloud Drive file, download it onto this iPad first, then import again."
+        case .createDestination:
+            return "Could not create a staging file for \(pickedName) in the app's storage."
+        case .read:
+            return "Reading \(pickedName) failed after \(ModelCatalog.humanBytes(failure.bytesWritten)) — the source file may be damaged, or it was moved or deleted during the import."
+        case .write:
+            return "Writing \(pickedName) into the app's storage failed after \(ModelCatalog.humanBytes(failure.bytesWritten)) — check the free storage, then import again."
+        }
+    }
+
+    private func failImport(_ name: String, _ message: String) {
+        lock.withLock { states[name]?.status = .failed(message) }
+        schedulePersist()
+        notify(name, force: true)
+        RunLog.shared.append(kind: "model-import-failed", summary: message)
+    }
+
     /// Install an imported LoRA (header check only — LoRAs have no
-    /// catalogue hash) into Models/loras.
-    func installLoRA(imported url: URL) -> Result<String, NSError> {
-        let dest = ModelCatalog.lorasDir.appendingPathComponent(url.lastPathComponent)
-        let accessible = url.startAccessingSecurityScopedResource()
-        defer { if accessible { url.stopAccessingSecurityScopedResource() } }
-        do {
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.copyItem(at: url, to: dest)
-        } catch {
-            return .failure(error as NSError)
+    /// catalogue hash) into Models/loras. Asynchronous like the
+    /// checkpoint import (Build 1 copied synchronously on the
+    /// caller's thread); the completion is delivered on the main
+    /// queue for the UI.
+    func installLoRA(imported url: URL, completion: @escaping @Sendable (Result<String, NSError>) -> Void) {
+        let job = ImportJob()
+        importQueue.async {
+            let pickedName = url.lastPathComponent
+            let dest = ModelCatalog.lorasDir.appendingPathComponent(pickedName)
+            let temp = ModelCatalog.lorasDir.appendingPathComponent(pickedName + ".importing")
+            let accessible = url.startAccessingSecurityScopedResource()
+            defer { if accessible { url.stopAccessingSecurityScopedResource() } }
+            func finish(_ result: Result<String, NSError>) {
+                DispatchQueue.main.async { completion(result) }
+            }
+            do {
+                _ = try ModelCatalog.streamCopy(from: url, to: temp) { _ in !job.isCancelled }
+            } catch let failure as StreamCopyFailure {
+                try? FileManager.default.removeItem(at: temp)
+                finish(.failure(NSError(domain: "Downloader", code: 3,
+                                        userInfo: [NSLocalizedDescriptionKey: Self.plainImportError(pickedName: pickedName, failure: failure)])))
+                return
+            } catch {
+                try? FileManager.default.removeItem(at: temp)
+                finish(.failure(error as NSError))
+                return
+            }
+            if let problem = ModelCatalog.headerProblem(at: temp) {
+                try? FileManager.default.removeItem(at: temp)
+                finish(.failure(NSError(domain: "Downloader", code: 2,
+                                        userInfo: [NSLocalizedDescriptionKey: "\(pickedName) is not a valid LoRA file (\(problem))."])))
+                return
+            }
+            do {
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: temp, to: dest)
+            } catch {
+                try? FileManager.default.removeItem(at: temp)
+                finish(.failure(error as NSError))
+                return
+            }
+            finish(.success(dest.lastPathComponent))
         }
-        if let problem = Self.headerProblem(at: dest) {
-            try? FileManager.default.removeItem(at: dest)
-            return .failure(NSError(domain: "Downloader", code: 2,
-                                    userInfo: [NSLocalizedDescriptionKey: problem]))
-        }
-        return .success(dest.lastPathComponent)
     }
 
     func setBackgroundCompletionHandler(_ handler: @escaping () -> Void) {
@@ -338,12 +505,13 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     /// Delete a model file and all of its bookkeeping (final,
     /// staging, marker, resume blob, state).
     func removeFile(spec: ModelFileSpec) {
+        if let job = lock.withLock({ importJobs[spec.fileName] }) { job.cancel() }
         if lock.withLock({ activeFile }) == spec.fileName { cancel(fileName: spec.fileName) }
         let fm = FileManager.default
         try? fm.removeItem(at: ModelCatalog.url(forFile: spec.fileName))
         try? fm.removeItem(at: ModelCatalog.stagingURL(forFile: spec.fileName))
         try? fm.removeItem(at: ModelCatalog.markerURL(forFile: spec.fileName))
-        try? fm.removeItem(at: resumeURL(for: spec.fileName))
+        clearResume(for: spec.fileName)
         lock.withLock {
             states.removeValue(forKey: spec.fileName)
             queue.removeAll { $0.fileName == spec.fileName }
@@ -355,6 +523,34 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     // MARK: - Queue pump + watchdog
 
     private func pumpQueue() {
+        // Fastest-source race (SongSpike Build 10 pattern): in
+        // Auto mode, the first download of a process races both
+        // sources with a real ~8 MB sample of the largest queued
+        // file before any task starts; tasks then use the winner.
+        // A pinned preference skips the race entirely.
+        let sample: ModelFileSpec? = lock.withLock {
+            if activeFile != nil || raceInFlight { return nil }
+            if SourceRacer.preference().forcedSource != nil { return nil }
+            if lastRace != nil { return nil }
+            return queue.filter { $0.url != nil }.max { $0.size < $1.size }
+        }
+        if let sample {
+            lock.withLock { raceInFlight = true }
+            Task { [weak self] in
+                let result = await SourceRacer.race(sample: sample)
+                guard let self else { return }
+                self.lock.withLock {
+                    self.lastRace = result
+                    self.raceInFlight = false
+                }
+                self.pumpQueue()
+            }
+            return
+        }
+        // A race is already running (started by an earlier pump):
+        // wait for it — it re-pumps when the winner is known.
+        if lock.withLock({ raceInFlight }) { return }
+        let source = SourceRacer.activeSource(lastRace: lock.withLock { lastRace })
         let next: (spec: ModelFileSpec, resume: Data?)? = lock.withLock {
             if activeFile != nil { return nil }
             guard let spec = queue.first else { return nil }
@@ -362,11 +558,38 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             activeFile = spec.fileName
             states[spec.fileName]?.status = .downloading
             states[spec.fileName]?.startedAt = Date()
-            lastProgressAt[spec.fileName] = Date()
-            let resume = try? Data(contentsOf: resumeURL(for: spec.fileName))
+            states[spec.fileName]?.sourceLabel = source.label
+            states[spec.fileName]?.bytesPerSecond = 0
+            lastReceived[spec.fileName] = 0
+            lastMovementAt[spec.fileName] = Date()
+            speedSamples.removeValue(forKey: spec.fileName)
+            fileSource[spec.fileName] = source
+            // Resume data is bound to the source it was captured
+            // from: on a source switch the blob is discarded and
+            // the file starts fresh from the current source.
+            // (Verified files are never re-fetched — enqueue skips
+            // them before this point.)
+            var resume: Data? = nil
+            if let blob = try? Data(contentsOf: resumeURL(for: spec.fileName)) {
+                let origin = (try? String(contentsOf: resumeSourceURL(for: spec.fileName), encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if SourceRacer.canUseResume(resumeSourceRaw: origin, current: source) {
+                    resume = blob
+                } else {
+                    clearResume(for: spec.fileName)
+                }
+            }
             return (spec, resume)
         }
-        guard let next, let url = next.spec.url else { return }
+        guard let next else { return }
+        guard let url = source.url(for: next.spec) else {
+            // Import-only specs are filtered by enqueue; if one
+            // ever lands here, fail openly instead of wedging the
+            // queue behind a permanently "active" file.
+            fail(next.spec.fileName, "\(next.spec.fileName) has no download source — it can only be imported from Files.")
+            pumpQueue()
+            return
+        }
         let task: URLSessionDownloadTask
         if let resume = next.resume {
             task = session.downloadTask(withResumeData: resume)
@@ -404,30 +627,41 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         timer?.cancel()
     }
 
-    /// 120 s without a single progress byte while the app is active:
-    /// cancel WITH resume data and fail openly (PersonaSpike audit
-    /// item 5). The 1 h resource timeout remains the guard while
-    /// the app is suspended.
+    /// Stall detection grounded in the task's OWN byte counter.
+    /// Build 1 measured from the last delegate progress callback —
+    /// but background-session callbacks are coalesced/throttled by
+    /// the system and the clock went stale across suspension, so
+    /// healthy-but-slow transfers could be cancelled as "stalled".
+    /// Here, only when countOfBytesReceived itself has not moved
+    /// for 300 s while the app is active do we cancel WITH resume
+    /// data and fail openly. The 6 h resource timeout remains the
+    /// guard while the app is suspended.
     private func watchdogTick() {
         let stalled: (name: String, task: URLSessionDownloadTask)? = lock.withLock {
-            guard let name = activeFile, let task = activeTask,
-                  let last = lastProgressAt[name],
-                  Date().timeIntervalSince(last) > 120 else { return nil }
+            guard let name = activeFile, let task = activeTask else { return nil }
+            let received = task.countOfBytesReceived
+            if received != (lastReceived[name] ?? 0) {
+                lastReceived[name] = received
+                lastMovementAt[name] = Date()
+                return nil
+            }
+            guard let last = lastMovementAt[name],
+                  Date().timeIntervalSince(last) > 300 else { return nil }
             return (name, task)
         }
         guard let stalled else { stopWatchdogIfIdle(); return }
         stalled.task.cancel(byProducingResumeData: { [weak self] resumeData in
             guard let self else { return }
             if let resumeData {
-                try? resumeData.write(to: self.resumeURL(for: stalled.name), options: [.atomic])
+                self.storeResume(resumeData, for: stalled.name)
             } else {
                 // A failure that produces no resume data clears any
                 // stale blob (Build-12 fix) — a later retry must not
                 // resurrect a dead transfer.
-                try? FileManager.default.removeItem(at: self.resumeURL(for: stalled.name))
+                self.clearResume(for: stalled.name)
             }
             self.lock.withLock {
-                self.states[stalled.name]?.status = .failed("Stalled — no data for 2 minutes. Check the connection, then retry; the download resumes where it stopped.")
+                self.states[stalled.name]?.status = .failed("Stalled — no data received for 5 minutes. Check the connection, then retry; the download resumes where it stopped.")
                 self.activeFile = nil
                 self.activeTask = nil
             }
@@ -468,7 +702,19 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         lock.withLock {
             states[name]?.bytesWritten = totalBytesWritten
             if totalBytesExpectedToWrite > 0 { states[name]?.totalBytes = totalBytesExpectedToWrite }
-            lastProgressAt[name] = Date()
+            // Smoothed live throughput for the UI's speed + ETA.
+            let now = Date()
+            if let prev = speedSamples[name] {
+                let dt = now.timeIntervalSince(prev.at)
+                if dt >= 0.5 {
+                    let instant = Double(totalBytesWritten - prev.bytes) / dt
+                    let smoothed = prev.speed > 0 ? 0.75 * prev.speed + 0.25 * instant : instant
+                    speedSamples[name] = (totalBytesWritten, now, smoothed)
+                    states[name]?.bytesPerSecond = smoothed
+                }
+            } else {
+                speedSamples[name] = (totalBytesWritten, now, 0)
+            }
         }
         schedulePersist()
         notify(name)
@@ -505,7 +751,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         let nsError = error as NSError
         // Resume data rides in the error's userInfo when iOS kept it.
         if let resume = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
-            try? resume.write(to: resumeURL(for: name), options: [.atomic])
+            storeResume(resume, for: name)
         }
         // If didFinishDownloadingTo already staged the file, verify
         // owns the outcome; a trailing error here is spurious.
@@ -571,11 +817,20 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             }
         }
         // Header first — a truncated or wrong file fails fast.
-        if let problem = Self.headerProblem(at: staging) {
+        if let problem = ModelCatalog.headerProblem(at: staging) {
             try? FileManager.default.removeItem(at: staging)
-            try? FileManager.default.removeItem(at: resumeURL(for: name))
+            clearResume(for: name)
             finishVerifyFailure(spec: spec, message: "\(name) is not a valid model file (\(problem)). It was deleted — download it again.")
             return
+        }
+        // Unknown catalogue size (import-only files): adopt the
+        // staged file's real size so verify progress is a real
+        // fraction instead of a permanent 0%.
+        if spec.size <= 0 {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: staging.path)
+            if let onDisk = (attrs?[.size] as? NSNumber)?.int64Value, onDisk > 0 {
+                lock.withLock { states[name]?.totalBytes = onDisk }
+            }
         }
         // Streaming SHA-256, constant memory.
         guard let hash = Self.streamingSHA256(of: staging, session: session, progress: { [weak self] bytes in
@@ -592,7 +847,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         }
         if let expected = spec.sha256, hash.lowercased() != expected.lowercased() {
             try? FileManager.default.removeItem(at: staging)
-            try? FileManager.default.removeItem(at: resumeURL(for: name))
+            clearResume(for: name)
             finishVerifyFailure(spec: spec, message: "\(name) failed its integrity check (SHA-256 mismatch) and was deleted. Download it again — only that file needs to come down.")
             return
         }
@@ -616,7 +871,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             finishVerifyFailure(spec: spec, message: "Could not install \(name): \(error.localizedDescription)")
             return
         }
-        try? FileManager.default.removeItem(at: resumeURL(for: name))
+        clearResume(for: name)
         lock.withLock {
             states[name]?.status = .complete
             persistedQueueNames.removeAll { $0 == name }
@@ -636,27 +891,9 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         RunLog.shared.append(kind: "model-verify-failed", summary: message)
     }
 
-    /// Header validation: safetensors files start with an 8-byte
-    /// little-endian JSON header length followed by a JSON object;
-    /// GGUF files start with the "GGUF" magic. Anything else is not
-    /// a model file we can use.
-    static func headerProblem(at url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return "file cannot be opened" }
-        defer { try? handle.close() }
-        guard let head = try? handle.read(upToCount: 8), head.count == 8 else { return "file is too small" }
-        let bytes = [UInt8](head)
-        if bytes[0] == 0x47, bytes[1] == 0x47, bytes[2] == 0x55, bytes[3] == 0x46 { return nil } // "GGUF"
-        var headerLen: UInt64 = 0
-        for i in 0..<8 { headerLen |= UInt64(bytes[i]) << (8 * i) }
-        guard headerLen > 0, headerLen < 512 * 1024 * 1024 else { return "safetensors header length is implausible" }
-        guard let jsonData = try? handle.read(upToCount: Int(headerLen)), jsonData.count == Int(headerLen) else {
-            return "safetensors header is truncated"
-        }
-        guard (try? JSONSerialization.jsonObject(with: jsonData)) is [String: Any] else {
-            return "safetensors header is not valid JSON"
-        }
-        return nil
-    }
+    // Header validation lives in ModelCatalog.headerProblem
+    // (moved in Build 2 so the host tests cover the exact code
+    // the import + verify paths run).
 
     /// SHA-256 over a POSIX fd with one reusable 1 MiB buffer —
     /// constant memory regardless of file size (the PersonaSpike
@@ -682,6 +919,14 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
+}
+
+/// Cancellation flag for an in-flight Files-import copy.
+final class ImportJob: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelledFlag = false
+    var isCancelled: Bool { lock.withLock { cancelledFlag } }
+    func cancel() { lock.withLock { cancelledFlag = true } }
 }
 
 /// Lock-protected verification tracker (watchdog + progress),
