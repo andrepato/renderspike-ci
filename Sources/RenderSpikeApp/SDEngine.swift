@@ -44,7 +44,26 @@ struct SDRequest: Sendable {
     var backend: String = "metal"
     var wtype: String? = nil
     var tensorTypeRules: String? = nil
+    /// Build 6: "allow flash attention" — the wrapper now resolves
+    /// this to the engine's flash_attn_mode "auto" (its on-device
+    /// probe executes candidate flash-attn graphs on the real
+    /// backend and only enables the path when one completes and
+    /// wins); false resolves to "off". It is NEVER forced "on" any
+    /// more: Build 5's forced-on diffusion flash attention is the
+    /// prime suspect in the on-device UNet engine_execute failure
+    /// (see sd_wrapper.cpp).
     var flashAttn: Bool = true
+
+    /// One-line run context appended to a surfaced generation
+    /// failure (Build 6): everything needed to diagnose the run
+    /// from a screenshot of the error alone — size, steps, sampler,
+    /// CFG, the flash-attention mode actually in force, backend,
+    /// and the device's memory position at failure time.
+    var failureContext: String {
+        let phys = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        let avail = Double(os_proc_available_memory()) / 1_073_741_824
+        return "[\(width)×\(height) · \(steps) steps · \(sampler) · CFG \(String(format: "%.1f", cfgScale)) · flash-attn \(flashAttn ? "auto" : "off") · backend \(backend) · device RAM \(String(format: "%.0f", phys)) GB · avail \(String(format: "%.1f", avail)) GB]"
+    }
     var vaeTileSize: Int = 512
     var loraPath: String? = nil
     var loraStrength: Float = 1.0

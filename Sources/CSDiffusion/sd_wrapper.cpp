@@ -262,32 +262,42 @@ int sdw_generate(const sdw_params_t * params,
             if (sd_opt_set_string(opt, "tensor_type_rules", params->tensor_type_rules) != SD_STATUS_OK)
                 wlog("SDW OPT REJECTED tensor_type_rules");
         }
-        if (params->flash_attn) {
-            // diffusion_flash_attn drives the sampler's attention
-            // (flash_attn_mode=on for the diffusion module — the
-            // score matrix is never materialised).
-            //
-            // Build 10: the generic "flash_attn" option is NO LONGER
-            // set. It forced flash_attn_mode=on for EVERY module,
-            // including the CLIP text encoder and the VAE, bypassing
-            // the engine's per-backend probe (ModelRuntime::
-            // flash_attention_for: Auto probes ggml_backend_
-            // supports_op, On trusts it blindly). On device (Build 9,
-            // iPhone 13, compact tier) the positive prompt encode —
-            // the first CLIP compute of the run — returned an empty
-            // condition and generation failed with "prompt encoding
-            // failed" before sampling, while the identical engine
-            // and options encode fine standalone on the host.
-            //
-            // Build 11 correction (Claude review §2.6): with only
-            // diffusion_flash_attn set, loader_options
-            // (sd/api/generation_program.cpp) resolves the OTHER
-            // modules to "off", NOT probed Auto — so Build 10 took
-            // CLIP flash attention forced-on -> OFF and the encode
-            // still failed. The earlier wording here ("restores the
-            // engine's probed Auto mode for CLIP/VAE") was wrong.
-            if (sd_opt_set_bool(opt, "diffusion_flash_attn", true) != SD_STATUS_OK)
-                wlog("SDW OPT REJECTED diffusion_flash_attn");
+        // Build 6 (RenderSpike): flash attention is set through the
+        // "flash_attn_mode" STRING option as "auto"/"off" — never
+        // forced "on". History of this block:
+        //
+        // Build 10: the generic "flash_attn" option was dropped
+        // (it forced flash_attn_mode=on for EVERY module, CLIP and
+        // VAE included, bypassing the engine's per-backend probe)
+        // in favour of "diffusion_flash_attn", which resolves the
+        // diffusion module to "on" and the others to "off"
+        // (loader_options in sd/api/generation_program.cpp).
+        //
+        // RenderSpike Build 5 on device (iPad Pro M2, 2026-12-05):
+        // with diffusion resolved to "on", the FIRST UNet compute
+        // of the run failed inside the Metal graph execution —
+        // "ENC runner 'unet' compute FAILED phase=engine_execute
+        // status=GGML status: error (operation failed)(-1)
+        // backend=MTL0 graph_nodes=5241 device_memory_error=''"
+        // (ggml_runner.cpp diag line) — while the text-encoder
+        // runners, resolved to "off" in the very same session,
+        // completed. "on" trusts the backend blindly:
+        // ModelRuntime::flash_attention_for resolves On without
+        // ever executing a flash-attention graph. Auto instead
+        // runs the engine's own probe (sd/core/probe/
+        // flash_attn.cpp), which EXECUTES candidate flash-attn
+        // graphs on the real backend at representative shapes
+        // (512x64, 1024x128) and enables flash attention only
+        // when a candidate completes and beats the decomposed
+        // path; a candidate that fails to complete resolves to
+        // "off" and attention decomposes into standard ops. So:
+        // flash_attn requested -> "auto" (probe-gated, every
+        // module); not requested -> "off" (explicit, matching the
+        // decomposed path the encoders already proved on device).
+        {
+            const char * fa_mode = params->flash_attn ? "auto" : "off";
+            if (sd_opt_set_string(opt, "flash_attn_mode", fa_mode) != SD_STATUS_OK)
+                wlog("SDW OPT REJECTED flash_attn_mode");
         }
         return opt;
     };
@@ -296,7 +306,7 @@ int sdw_generate(const sdw_params_t * params,
     wlog(std::string("SDW CONFIG backend=") + (requested_backend.empty() ? "default" : requested_backend) +
          " wtype=" + (params->wtype ? params->wtype : "keep") +
          " rules=" + (params->tensor_type_rules ? params->tensor_type_rules : "none") +
-         " flash_attn=" + (params->flash_attn ? "on" : "off") +
+         " flash_attn_mode=" + (params->flash_attn ? "auto" : "off") +
          " vae_tile=" + std::to_string(params->vae_tile_size) +
          " auto_fit=default(on) mmap=on");
 
@@ -532,15 +542,19 @@ int sdw_generate_video(const sdw_video_params_t * params,
                        sdw_progress_fn progress,
                        void * user_data,
                        uint8_t ** out_rgb, int * out_frames,
+                       int * out_width, int * out_height,
                        char * err_buf, int err_buf_len) {
     if (!params || !params->diffusion_model_path || !params->vae_path || !params->llm_path ||
         !params->prompt || !params->init_image || !out_rgb || !out_frames ||
+        !out_width || !out_height ||
         params->width <= 0 || params->height <= 0 || params->video_frames <= 0) {
         if (err_buf && err_buf_len > 0) snprintf(err_buf, static_cast<size_t>(err_buf_len), "invalid arguments");
         return -1;
     }
     *out_rgb = nullptr;
     *out_frames = 0;
+    *out_width = 0;
+    *out_height = 0;
     g_vid_progress = progress;
     g_vid_log = params->log;
     g_vid_user = user_data;
@@ -566,9 +580,16 @@ int sdw_generate_video(const sdw_video_params_t * params,
         set_error(err_buf, err_buf_len, "out of memory creating options");
         goto cleanup;
     }
+    // The UMT5 file goes in as BOTH llm_path and t5xxl_path: the
+    // engine resolves the text-encoder source as llm_path first, but
+    // t5xxl_path is the weight source for the text encoder's
+    // "text_encoders.t5xxl.transformer." prefix — upstream's own
+    // examples point both at the UMT5 file (setting only t5xxl_path
+    // would leave the text source pointing at the DiT file).
     if (sd_opt_set_string(ctx_opt, "diffusion_model_path", params->diffusion_model_path) != SD_STATUS_OK ||
         sd_opt_set_string(ctx_opt, "vae_path", params->vae_path) != SD_STATUS_OK ||
-        sd_opt_set_string(ctx_opt, "llm_path", params->llm_path) != SD_STATUS_OK) {
+        sd_opt_set_string(ctx_opt, "llm_path", params->llm_path) != SD_STATUS_OK ||
+        sd_opt_set_string(ctx_opt, "t5xxl_path", params->llm_path) != SD_STATUS_OK) {
         set_error(err_buf, err_buf_len, "video model paths rejected");
         goto cleanup;
     }
@@ -624,7 +645,13 @@ int sdw_generate_video(const sdw_video_params_t * params,
         sd_opt_set_int(vid_opt, "seed", params->seed) != SD_STATUS_OK ||
         sd_opt_set_int(vid_opt, "sample.steps", params->steps) != SD_STATUS_OK ||
         sd_opt_set_string(vid_opt, "sample.method", "euler") != SD_STATUS_OK ||
-        sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", params->cfg_scale) != SD_STATUS_OK) {
+        sd_opt_set_float(vid_opt, "sample.guidance.txt_cfg", params->cfg_scale) != SD_STATUS_OK ||
+        // Wan TI2V-5B's official server recipe uses flow_shift 5.0
+        // (CLI examples use 3.0); set it explicitly rather than
+        // depending on the model-definition default. The scheduler
+        // stays unset on purpose: the model default is the
+        // upstream-tested path.
+        sd_opt_set_float(vid_opt, "sample.flow_shift", 5.0) != SD_STATUS_OK) {
         set_error(err_buf, err_buf_len, "video generation options rejected");
         goto cleanup;
     }
@@ -647,35 +674,59 @@ int sdw_generate_video(const sdw_video_params_t * params,
         }
     }
     {
-        const sd_video_t * video = sd_result_get_video(result);
-        const sd_tensor_t * tensor = video ? video->data : nullptr;
-        if (!tensor || sd_tensor_type(tensor) != SD_TENSOR_U8 || sd_tensor_rank(tensor) != 4 ||
-            sd_tensor_dim(tensor, 0) != 3) {
-            set_error(err_buf, err_buf_len, "video result tensor has an unexpected layout");
+        // Drain per frame (the result stores one [C,W,H] tensor per
+        // frame; sd_result_get_video would materialise a second full
+        // copy). The engine aligns sizes/frame counts to the model
+        // grid, so the RESULT's dims — read from the first frame —
+        // are authoritative and returned to the caller.
+        if (sd_result_get_kind(result) != SD_RESULT_VIDEO) {
+            set_error(err_buf, err_buf_len, "generation did not produce a video result");
             goto cleanup;
         }
-        const int64_t w = sd_tensor_dim(tensor, 1);
-        const int64_t h = sd_tensor_dim(tensor, 2);
-        const int64_t t = sd_tensor_dim(tensor, 3);
-        if (w != params->width || h != params->height || t <= 0) {
-            set_error(err_buf, err_buf_len, "video result dimensions differ from the request");
+        const size_t count = sd_result_get_image_count(result);
+        if (count < 1) {
+            set_error(err_buf, err_buf_len, "video generation produced no frames");
             goto cleanup;
         }
-        const size_t total = sd_tensor_byte_size(tensor);
-        const uint8_t * data = static_cast<const uint8_t *>(sd_tensor_data(tensor));
-        if (!data || total != static_cast<size_t>(w) * h * 3 * t) {
-            set_error(err_buf, err_buf_len, "video result tensor size mismatch");
+        uint8_t * first_rgb = nullptr;
+        int fw = 0, fh = 0;
+        if (!tensor_to_rgb(sd_result_get_image(result, 0), &first_rgb, &fw, &fh)) {
+            set_error(err_buf, err_buf_len, "video frame tensor has an unexpected layout");
             goto cleanup;
         }
-        uint8_t * frames = static_cast<uint8_t *>(malloc(total));
+        const size_t frame_bytes = static_cast<size_t>(fw) * fh * 3;
+        uint8_t * frames = static_cast<uint8_t *>(malloc(frame_bytes * count));
         if (!frames) {
+            free(first_rgb);
             set_error(err_buf, err_buf_len, "out of memory copying video frames");
             goto cleanup;
         }
-        memcpy(frames, data, total);
+        memcpy(frames, first_rgb, frame_bytes);
+        free(first_rgb);
+        bool drain_ok = true;
+        for (size_t i = 1; i < count; i++) {
+            uint8_t * rgb = nullptr;
+            int w = 0, h = 0;
+            if (!tensor_to_rgb(sd_result_get_image(result, i), &rgb, &w, &h) || w != fw || h != fh) {
+                free(rgb);
+                drain_ok = false;
+                break;
+            }
+            memcpy(frames + i * frame_bytes, rgb, frame_bytes);
+            free(rgb);
+        }
+        if (!drain_ok) {
+            free(frames);
+            set_error(err_buf, err_buf_len, "video frames have inconsistent layouts");
+            goto cleanup;
+        }
         *out_rgb = frames;
-        *out_frames = static_cast<int>(t);
-        vlog("SDW VIDEO OK frames=" + std::to_string(t) + " bytes=" + std::to_string(total));
+        *out_frames = static_cast<int>(count);
+        *out_width = fw;
+        *out_height = fh;
+        vlog("SDW VIDEO OK frames=" + std::to_string(count) +
+             " size=" + std::to_string(fw) + "x" + std::to_string(fh) +
+             " fps=" + std::to_string(sd_result_get_fps(result)));
     }
     rc = 0;
 

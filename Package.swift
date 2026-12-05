@@ -3,15 +3,19 @@
 import PackageDescription
 
 /// RenderSpike: a fully local, on-device generation studio (stills +
-/// image-to-video) for iPad. One engine target — CSDiffusion, the
+/// image-to-video) for iPad. Two engine targets: CSDiffusion, the
 /// stable-diffusion.cpp tree vendored byte-identical from PersonaSpike
 /// (leejet master @ 52491bd + leejet/ggml @ eeda9ec4), which carries
-/// both the SDXL image path and the Wan video path. No MLX, no llama:
-/// nothing in this app needs Apple's `metal` tool at build time
-/// (ggml-metal shaders are embedded as sources and compiled by the
-/// device at runtime), so the package builds under Linux xtool and on
-/// the macOS CI runner alike; the Mac runner is still the ship route
-/// because Assets.car needs actool.
+/// both the SDXL image path and the Wan video path; and (Build 6)
+/// CLlama, the llama.cpp tree vendored byte-identical from
+/// PersonaSpike, which powers the Create tab's prompt assistant.
+/// Nothing in this app needs Apple's `metal` tool at build time
+/// (CSDiffusion's ggml-metal shaders are embedded as sources and
+/// compiled by the device at runtime; CLlama's are the precompiled
+/// ci/default.metallib staged into the bundle), so the package
+/// builds under Linux xtool and on the macOS CI runner alike; the
+/// Mac runner is still the ship route because Assets.car needs
+/// actool.
 
 /// Apple-only settings for the C/C++ engine. The package only
 /// targets iOS; the condition keeps a Linux host `swift build` from
@@ -27,6 +31,88 @@ let optFlags: [String] = [
     "-Xclang", "-vectorize-slp",
 ]
 let cpuFlags: [String] = ["-mcpu=apple-a12"]
+
+// MARK: - CLlama (vendored byte-identical from PersonaSpike, Build 6)
+//
+// The prompt assistant's text engine. Its ggml copy is UNPREFIXED —
+// CSDiffusion's ggml carries sd_symbol_prefix.h, which is exactly
+// what lets the two ggml copies coexist in one binary (the
+// PersonaSpike arrangement, proven on device there).
+//
+// Shader delivery differs from CSDiffusion's: this fork's
+// ggml-metal is NOT built with GGML_METAL_EMBED_LIBRARY. Its
+// device init (ggml-metal-device.m, "Perotta deviation") looks for
+// a precompiled default.metallib at the APP BUNDLE ROOT first and
+// only falls back to compiling kernel sources from bundle
+// resources — resources this target deliberately does not ship
+// (ggml-metal/kernels is excluded, as in PersonaSpike). The
+// metallib is the PersonaSpike-staged ci/default.metallib,
+// compiled from THESE kernel sources; prepare_renderspike.py
+// stages it into the .app before signing (and build-local.sh for
+// the local smoke build). Without it the wrapper reports CPU-only
+// (llama_wrapper_uses_metal == false).
+
+let cllamaSettings: [CSetting] = [
+    .headerSearchPath("."),
+    .headerSearchPath("llama"),
+    .headerSearchPath("llama/models"),
+    .headerSearchPath("ggml"),
+    .headerSearchPath("ggml-cpu"),
+    .headerSearchPath("ggml-cpu/amx"),
+    .headerSearchPath("ggml-cpu/tiled"),
+    .headerSearchPath("mtmd"),
+    .headerSearchPath("vendor"),
+    .headerSearchPath("vendor/hash"),
+    .define("GGML_USE_METAL", .when(platforms: iOSOnlyPlatforms)),
+    .define("GGML_USE_CPU"),
+    // GGML_BACKEND_DL must NOT be defined at all (see AgentSpike).
+    .define("GGML_USE_ACCELERATE", .when(platforms: iOSOnlyPlatforms)),
+    .define("LLAMA_BUILD"),
+    .define("NDEBUG"),
+    .unsafeFlags(["-w"]),
+    .unsafeFlags(optFlags),
+    .unsafeFlags(cpuFlags, .when(platforms: iOSOnlyPlatforms)),
+]
+let cllamaCXXSettings: [CXXSetting] = [
+    .headerSearchPath("."),
+    .headerSearchPath("llama"),
+    .headerSearchPath("llama/models"),
+    .headerSearchPath("ggml"),
+    .headerSearchPath("ggml-cpu"),
+    .headerSearchPath("ggml-cpu/amx"),
+    .headerSearchPath("ggml-cpu/tiled"),
+    .headerSearchPath("mtmd"),
+    .headerSearchPath("vendor"),
+    .headerSearchPath("vendor/hash"),
+    .define("GGML_USE_METAL", .when(platforms: iOSOnlyPlatforms)),
+    .define("GGML_USE_CPU"),
+    .define("GGML_USE_ACCELERATE", .when(platforms: iOSOnlyPlatforms)),
+    .define("LLAMA_BUILD"),
+    .define("NDEBUG"),
+    .unsafeFlags(["-w"]),
+    .unsafeFlags(optFlags),
+    .unsafeFlags(cpuFlags, .when(platforms: iOSOnlyPlatforms)),
+]
+
+let cllamaTarget: Target = .target(
+    name: "CLlama",
+    path: "Sources/CLlama",
+    exclude: [
+        "vendor/hash/sha1/sha1.c",
+        "vendor/hash/xxhash/LICENSE",
+        "vendor/hash/rotate-bits/LICENSE.md",
+        "vendor/hash/sha256/LICENSE",
+        "ggml-metal/kernels",
+    ],
+    publicHeadersPath: "include",
+    cSettings: cllamaSettings + [.unsafeFlags(["-fno-objc-arc"])],
+    cxxSettings: cllamaCXXSettings,
+    linkerSettings: [
+        .linkedFramework("Accelerate", .when(platforms: iOSOnlyPlatforms)),
+        .linkedFramework("Metal", .when(platforms: iOSOnlyPlatforms)),
+        .linkedFramework("Foundation", .when(platforms: iOSOnlyPlatforms)),
+    ]
+)
 
 // MARK: - CSDiffusion (stable-diffusion.cpp master 52491bd + leejet/ggml eeda9ec4)
 //
@@ -154,9 +240,11 @@ let package = Package(
             name: "RenderSpikeApp",
             dependencies: [
                 .target(name: "CSDiffusion", condition: .when(platforms: iOSOnlyPlatforms)),
+                .target(name: "CLlama", condition: .when(platforms: iOSOnlyPlatforms)),
             ],
             path: "Sources/RenderSpikeApp"
         ),
+        cllamaTarget,
         csdiffusionTarget,
     ],
     // C++17: upstream sd.cpp pins cxx_std_17 (its sources rely on

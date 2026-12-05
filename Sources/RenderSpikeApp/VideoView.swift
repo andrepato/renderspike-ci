@@ -12,6 +12,9 @@ final class VideoJob: ObservableObject {
     @Published var finished = false
 
     func start(request: VideoRequest, sourceName: String, appModel: AppModel) {
+        // Build 6: the prompt assistant's LLM is never resident
+        // alongside the diffusion engine — unload it first.
+        PromptAssistantRuntime.shared.unload()
         running = true
         step = 0
         steps = request.steps

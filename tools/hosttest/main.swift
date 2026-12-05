@@ -13,9 +13,11 @@ import Foundation
 // downloadable LUSTIFY catalogue pins (size + SHA-256 from the
 // publisher's metadata) and the full safetensors validation
 // (tensor offsets vs the real file size + family key
-// signature) over synthetic headers.
+// signature) over synthetic headers. Build 6 adds: the
+// prompt-assistant Qwen catalogue pin (HF API size + LFS
+// SHA-256) and the PROMPT / NEGATIVE output parser.
 // Run with:
-//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
+//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift Sources/RenderSpikeApp/PromptAssistant.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
 // Exits non-zero on the first failed expectation.
 
 var failures = 0
@@ -716,6 +718,100 @@ if case .notSafetensors = ModelCatalog.validateSafetensors(at: ggufURL, family: 
 expect(ModelCatalog.validateSafetensors(at: tmp.appendingPathComponent("missing2.safetensors"),
                                         family: .sdxlCheckpoint).isOK == false,
        "validation: a missing file is rejected")
+
+// MARK: - Build 6: prompt-assistant catalogue pin (verified
+// against the Hugging Face API 2026-12-05: repo metadata size +
+// LFS SHA-256, GGUF v3 header from a ranged fetch)
+
+let qwen = ModelCatalog.entry(id: "qwen3-prompt-assistant")
+expect(qwen != nil, "qwen: prompt-assistant entry exists")
+expect(qwen?.kind == .textModel, "qwen: entry kind is textModel (never a Create checkpoint)")
+expect(qwen?.files.count == 1, "qwen: single file")
+let qwenSpec = qwen?.files.first
+expect(qwenSpec?.fileName == "Huihui-Qwen3-8B-abliterated-v2.Q4_K_M.gguf",
+       "qwen: internal file name is the publisher's file name")
+expect(qwenSpec?.size == 5_027_780_352, "qwen: size pin 5,027,780,352 B (HF API)")
+expect(qwenSpec?.sha256 == "0bdba3b32d450374b3c404d9ad531703db139b33798149efc84e2bce45eedbb5",
+       "qwen: SHA-256 pin matches the HF LFS hash")
+expect(qwenSpec?.urlString == "https://huggingface.co/mradermacher/Huihui-Qwen3-8B-abliterated-v2-GGUF/resolve/main/Huihui-Qwen3-8B-abliterated-v2.Q4_K_M.gguf",
+       "qwen: download URL pin")
+expect(qwenSpec?.role == "textModel", "qwen: role is textModel")
+expect(qwenSpec?.family == nil, "qwen: no safetensors family pin (GGUF validation is magic + size + hash)")
+expect(ModelCatalog.promptAssistantSpec.fileName == qwenSpec?.fileName,
+       "qwen: promptAssistantSpec resolves to the same file")
+
+// GGUF header path: the synthetic GGUF from the header-check
+// section passes headerProblem (magic), and a 2-byte stub fails.
+expect(ModelCatalog.headerProblem(at: ggufURL) == nil,
+       "qwen: a GGUF file passes the header check")
+let ggufStub = writeTemp("stub.gguf", Data([0x47, 0x47]))
+expect(ModelCatalog.headerProblem(at: ggufStub) != nil,
+       "qwen: a truncated GGUF stub fails the header check")
+
+// MARK: - Build 6: PROMPT / NEGATIVE parser
+
+expect(PromptOutputParser.parse("PROMPT: a red fox in snow, morning light\nNEGATIVE: blurry, text")
+        == ParsedPrompt(prompt: "a red fox in snow, morning light", negative: "blurry, text"),
+       "parser: both blocks")
+expect(PromptOutputParser.parse("PROMPT: only a prompt")
+        == ParsedPrompt(prompt: "only a prompt", negative: ""),
+       "parser: missing NEGATIVE -> empty negative")
+expect(PromptOutputParser.parse("prompt: lower case\nNegative Prompt: caps and long label")
+        == ParsedPrompt(prompt: "lower case", negative: "caps and long label"),
+       "parser: messy casing + 'Negative Prompt:' label")
+expect(PromptOutputParser.parse("  PROMPT :   spaced out  \n\nNEGATIVE:  x ")
+        == ParsedPrompt(prompt: "spaced out", negative: "x"),
+       "parser: whitespace around labels and values")
+expect(PromptOutputParser.parse("Sure! Here is a prompt for you:\nPROMPT: abc\nNEGATIVE: def")
+        == ParsedPrompt(prompt: "abc", negative: "def"),
+       "parser: prose before the blocks is dropped")
+expect(PromptOutputParser.parse("**PROMPT:** bold header\n**NEGATIVE:** n1, n2")
+        == ParsedPrompt(prompt: "bold header", negative: "n1, n2"),
+       "parser: markdown-bold headers")
+expect(PromptOutputParser.parse("## Prompt:\nheader hash\n## Negative:\nnn")
+        == ParsedPrompt(prompt: "header hash", negative: "nn"),
+       "parser: markdown-heading headers, values on the next line")
+expect(PromptOutputParser.parse("<think>let me think, PROMPT: fake</think>\nPROMPT: the real one\nNEGATIVE: n")
+        == ParsedPrompt(prompt: "the real one", negative: "n"),
+       "parser: think block stripped (its fake header ignored)")
+expect(PromptOutputParser.parse("<think>unterminated reasoning")
+        == nil,
+       "parser: unterminated think block leaves nothing usable")
+expect(PromptOutputParser.parse("PROMPT: ```\nfenced prompt text\n```\nNEGATIVE: n")
+        == ParsedPrompt(prompt: "fenced prompt text", negative: "n"),
+       "parser: code fences around a block are dropped")
+expect(PromptOutputParser.parse("just a plain prompt about cats, soft window light")
+        == ParsedPrompt(prompt: "just a plain prompt about cats, soft window light", negative: ""),
+       "parser: no headers -> whole text is the prompt")
+expect(PromptOutputParser.parse("Prompts are fun: yes they are\nPROMPT: real")
+        == ParsedPrompt(prompt: "real", negative: ""),
+       "parser: 'Prompts are fun:' is prose, not a header")
+expect(PromptOutputParser.parse("") == nil,
+       "parser: empty output -> nil")
+expect(PromptOutputParser.parse("PROMPT: \nNEGATIVE: x") == nil,
+       "parser: empty prompt block -> nil")
+expect(PromptOutputParser.parse("PROMPT: line one\nline two continues\nNEGATIVE: n")
+        == ParsedPrompt(prompt: "line one\nline two continues", negative: "n"),
+       "parser: multi-line prompt block kept whole")
+
+// MARK: - Build 6: assistant message builders
+
+let writeMsgs = PromptAssistantScript.writeMessages(idea: "a lighthouse keeper in a storm")
+expect(writeMsgs.count == 2 && writeMsgs[0].role == "system" && writeMsgs[1].role == "user",
+       "script: write mode is system + user")
+expect(writeMsgs[1].content.contains("a lighthouse keeper in a storm"),
+       "script: write mode carries the idea")
+expect(writeMsgs[1].content.contains("/no_think"),
+       "script: write mode asks for no thinking block")
+expect(writeMsgs[0].content.contains("PROMPT:"),
+       "script: system prompt states the output contract")
+let improveMsgs = PromptAssistantScript.improveMessages(prompt: "a girl at a wheel", negative: "blurry")
+expect(improveMsgs[1].content.contains("a girl at a wheel"),
+       "script: improve mode carries the user's prompt")
+expect(improveMsgs[1].content.contains("blurry"),
+       "script: improve mode carries the existing negative")
+expect(PromptAssistantScript.improveMessages(prompt: "x", negative: "")[1].content.contains("Current negative") == false,
+       "script: improve mode omits an empty negative")
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

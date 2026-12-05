@@ -72,7 +72,7 @@ enum SafetensorsValidation: Equatable, Sendable {
 }
 
 struct ModelEntry: Identifiable, Sendable {
-    enum Kind: Sendable { case checkpoint, loraSlot, videoSet }
+    enum Kind: Sendable { case checkpoint, loraSlot, videoSet, textModel }
     var id: String
     var name: String
     var kind: Kind
@@ -116,6 +116,32 @@ enum ModelCatalog {
                 family: .sdxlCheckpoint),
         ])
 
+    /// Build 6: the Create tab's prompt assistant — an
+    /// abliterated Qwen3-8B (huihui-ai's refusal-removed build,
+    /// GGUF-quantised by mradermacher) that writes image prompts
+    /// from a rough idea and improves the user's own prompts,
+    /// adult content included, entirely on-device. Verified
+    /// against the Hugging Face API 2026-12-05: size and LFS
+    /// SHA-256 below match the repo metadata exactly, and a
+    /// ranged fetch confirmed the GGUF v3 header (399 tensors,
+    /// general.architecture = qwen3). GGUF validation is the
+    /// header-magic check + size + SHA-256 — the safetensors
+    /// validator does not apply (Downloader.runVerify only runs
+    /// it for .safetensors files).
+    static let promptAssistant = ModelEntry(
+        id: "qwen3-prompt-assistant",
+        name: "Prompt assistant (text model)",
+        kind: .textModel,
+        blurb: "Qwen3-8B (abliterated) in GGUF Q4_K_M, run by the on-device llama.cpp engine. Powers the Create tab's prompt assistant: it writes SDXL prompts from a rough idea and improves your own prompts — including adult ones, without refusing or sanitising. It loads only while you use the assistant and unloads before any image or video generation, so the two engines are never resident together.",
+        files: [
+            ModelFileSpec(
+                fileName: "Huihui-Qwen3-8B-abliterated-v2.Q4_K_M.gguf",
+                urlString: "https://huggingface.co/mradermacher/Huihui-Qwen3-8B-abliterated-v2-GGUF/resolve/main/Huihui-Qwen3-8B-abliterated-v2.Q4_K_M.gguf",
+                size: 5_027_780_352,
+                sha256: "0bdba3b32d450374b3c404d9ad531703db139b33798149efc84e2bce45eedbb5",
+                role: "textModel"),
+        ])
+
     static let loraSlot = ModelEntry(
         id: "lora-import",
         name: "LoRA (Files import)",
@@ -149,7 +175,7 @@ enum ModelCatalog {
                 role: "textEncoder"),
         ])
 
-    static let entries: [ModelEntry] = [lustify, juggernaut, loraSlot, wanVideo]
+    static let entries: [ModelEntry] = [lustify, juggernaut, promptAssistant, loraSlot, wanVideo]
 
     static func entry(id: String) -> ModelEntry? { entries.first { $0.id == id } }
     static func file(named name: String) -> ModelFileSpec? {
@@ -233,6 +259,11 @@ enum ModelCatalog {
     static func readyCheckpoints() -> [ModelEntry] {
         entries.filter { $0.kind == .checkpoint && isReady($0) }
     }
+
+    /// The prompt assistant's file spec, and whether the verified
+    /// model is on disk (Build 6).
+    static var promptAssistantSpec: ModelFileSpec { promptAssistant.files[0] }
+    static func promptAssistantReady() -> Bool { isReady(promptAssistant) }
 
     /// Imported LoRAs available to the Create/Video tabs.
     static func importedLoRAs() -> [URL] {

@@ -14,6 +14,9 @@ final class CreateJob: ObservableObject {
 
     func start(request: SDRequest, modelName: String, loraName: String?,
                appModel: AppModel) {
+        // Build 6: the prompt assistant's LLM is never resident
+        // alongside the diffusion engine — unload it first.
+        PromptAssistantRuntime.shared.unload()
         running = true
         step = 0
         steps = request.steps
@@ -72,8 +75,14 @@ final class CreateJob: ObservableObject {
                         self.error = "The image was generated but could not be saved."
                     }
                 case .failure(let err):
-                    self.error = err.localizedDescription
-                    RunLog.shared.append(kind: "image-failed", summary: err.localizedDescription)
+                    // Build 6: the surfaced failure carries the
+                    // run's full context (size, steps, sampler,
+                    // CFG, flash-attn mode, backend, memory) so a
+                    // screenshot of the error alone is diagnosable
+                    // — Build 5's bare engine string was not.
+                    let detailed = "\(err.localizedDescription)\n\(request.failureContext) · model \(modelName)"
+                    self.error = detailed
+                    RunLog.shared.append(kind: "image-failed", summary: detailed)
                 }
             }
         }
@@ -154,6 +163,7 @@ struct CreateView: View {
                     TextField("Negative prompt", text: $negativePrompt, axis: .vertical)
                         .lineLimit(2...4)
                 }
+                PromptAssistantSection(prompt: $prompt, negativePrompt: $negativePrompt)
                 Section("Settings") {
                     Picker("Size", selection: $sizeLabel) {
                         ForEach(sizes, id: \.label) { Text($0.label).tag($0.label) }
