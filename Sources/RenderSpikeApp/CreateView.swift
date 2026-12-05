@@ -69,6 +69,9 @@ final class CreateJob: ObservableObject {
                     if GalleryStore.shared.saveImage(rgb: output.rgb, width: output.width,
                                                      height: output.height, record: record) != nil {
                         RunLog.shared.append(kind: "image", summary: "\(record.fileName) model=\(modelName) lora=\(loraName ?? "-") seed=\(request.seed) steps=\(request.steps) cfg=\(request.cfgScale) sampler=\(request.sampler) \(output.width)x\(output.height) wall=\(String(format: "%.1f", wall))s")
+                        if let summary = GenerateDiagnostics.shared.lastSummary {
+                            RunLog.shared.append(kind: "image-diag", summary: "outcome=success resolved_flash_attn \(summary.contextText) file=\(GenerateDiagnostics.shared.latestFileURL()?.lastPathComponent ?? "?")")
+                        }
                         self.finished = true
                         appModel.refreshGallery()
                     } else {
@@ -80,9 +83,17 @@ final class CreateJob: ObservableObject {
                     // CFG, flash-attn mode, backend, memory) so a
                     // screenshot of the error alone is diagnosable
                     // — Build 5's bare engine string was not.
-                    let detailed = "\(err.localizedDescription)\n\(request.failureContext) · model \(modelName)"
+                    // Build 7: the flash-attn in that context is
+                    // the RESOLVED mode from the diagnostics
+                    // record (the engine's own ENC FA / probe
+                    // lines), not the requested one.
+                    let summary = GenerateDiagnostics.shared.lastSummary
+                    let detailed = "\(err.localizedDescription)\n\(request.failureContext(resolvedFA: summary?.contextText)) · model \(modelName)"
                     self.error = detailed
                     RunLog.shared.append(kind: "image-failed", summary: detailed)
+                    if let summary {
+                        RunLog.shared.append(kind: "image-diag", summary: "outcome=failed resolved_flash_attn \(summary.contextText) file=\(GenerateDiagnostics.shared.latestFileURL()?.lastPathComponent ?? "?")")
+                    }
                 }
             }
         }
@@ -108,6 +119,12 @@ struct CreateView: View {
     @State private var sampler = "DPM++ 2M Karras"
     @State private var randomSeed = true
     @State private var seedText = "12345"
+    /// Build 7 diagnostic switch: "auto" lets the engine probe
+    /// the GPU and choose its attention path; "off" hard-disables
+    /// flash attention (decomposed path guaranteed, no probing)
+    /// — the decisive A/B for the UNet engine_execute failure.
+    @AppStorage("diagFlashAttnMode") private var flashAttnMode = "auto"
+    @State private var latestDiagURL: URL?
 
     private let sizes: [(label: String, w: Int, h: Int)] = [
         ("832 × 1216", 832, 1216),
@@ -181,6 +198,15 @@ struct CreateView: View {
                     Picker("Sampler", selection: $sampler) {
                         ForEach(samplers, id: \.self) { Text($0) }
                     }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("Flash attention", selection: $flashAttnMode) {
+                            Text("Auto").tag("auto")
+                            Text("Off").tag("off")
+                        }
+                        .pickerStyle(.segmented)
+                        Text("Diagnostic switch. Auto: the engine probes the GPU and picks its attention path. Off: flash attention hard-disabled — the decomposed path, no probing. The resolved path is recorded in Diagnostics.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Toggle("Random seed", isOn: $randomSeed)
                     if !randomSeed {
                         HStack {
@@ -230,8 +256,24 @@ struct CreateView: View {
                         }
                     }
                 }
+                Section("Diagnostics") {
+                    if let url = latestDiagURL {
+                        ShareLink(item: url) {
+                            Label("Share diagnostics", systemImage: "square.and.arrow.up")
+                        }
+                        Text("Latest generate record (\(url.lastPathComponent)): the full engine log with waypoints, the resolved flash-attention path, per-runner graph stats and Metal state. After a failed run, share this file back for diagnosis.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("No generate has run yet — the diagnostics record for a run appears here after the first Generate.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }
             .navigationTitle("Create")
+            .onAppear { latestDiagURL = GenerateDiagnostics.shared.latestFileURL() }
+            .onChange(of: job.running) { _, running in
+                if !running { latestDiagURL = GenerateDiagnostics.shared.latestFileURL() }
+            }
         }
     }
 
@@ -247,6 +289,7 @@ struct CreateView: View {
             steps: Int(steps), seed: seed,
             cfgScale: Float(cfg),
             sampler: sampler,
+            flashAttn: flashAttnMode == "auto",
             loraPath: loraPath,
             loraStrength: Float(loraWeight))
         job.start(request: request, modelName: entry.name,

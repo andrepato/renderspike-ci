@@ -59,10 +59,16 @@ struct SDRequest: Sendable {
     /// from a screenshot of the error alone — size, steps, sampler,
     /// CFG, the flash-attention mode actually in force, backend,
     /// and the device's memory position at failure time.
-    var failureContext: String {
+    /// Build 7: `resolvedFA` is the mode the engine's probe
+    /// ACTUALLY resolved (extracted from its own ENC FA / probe
+    /// log lines by the diagnostics recorder) — Build 6 printed
+    /// only the requested "auto", which is exactly what a
+    /// falsified fix must not do.
+    func failureContext(resolvedFA: String?) -> String {
         let phys = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
         let avail = Double(os_proc_available_memory()) / 1_073_741_824
-        return "[\(width)×\(height) · \(steps) steps · \(sampler) · CFG \(String(format: "%.1f", cfgScale)) · flash-attn \(flashAttn ? "auto" : "off") · backend \(backend) · device RAM \(String(format: "%.0f", phys)) GB · avail \(String(format: "%.1f", avail)) GB]"
+        let fa = "flash-attn \(flashAttn ? "auto" : "off") · resolved \(resolvedFA ?? "unknown")"
+        return "[\(width)×\(height) · \(steps) steps · \(sampler) · CFG \(String(format: "%.1f", cfgScale)) · \(fa) · backend \(backend) · device RAM \(String(format: "%.0f", phys)) GB · avail \(String(format: "%.1f", avail)) GB]"
     }
     var vaeTileSize: Int = 512
     var loraPath: String? = nil
@@ -97,9 +103,35 @@ final class SDEngine: @unchecked Sendable {
                   onPreview: @escaping @Sendable (Data, Int, Int, Int) -> Void,
                   onLogLine: @escaping @Sendable (String) -> Void) -> Result<SDOutput, NSError> {
         queue.sync {
-            box.onProgress = onProgress
-            box.onPreview = onPreview
-            box.onLogLine = onLogLine
+            // Build 7: full diagnostics record for this run.
+            // Every engine/wrapper line lands in the persisted
+            // record (Documents/diagnostics), timestamped; the
+            // caller's callbacks still fire as before.
+            let diag = GenerateDiagnostics.shared
+            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+            let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+            diag.begin(header: [
+                "=== RenderSpike generate diagnostics ===",
+                "app=\(appVersion) (\(appBuild)) engine=\(engineVersion)",
+                "model=\(request.modelPath)",
+                "prompt=\(request.prompt)",
+                "negative=\(request.negativePrompt)",
+                "size=\(request.width)x\(request.height) steps=\(request.steps) seed=\(request.seed) cfg=\(request.cfgScale) sampler=\(request.sampler)",
+                "flash_attn_requested=\(request.flashAttn ? "auto" : "off") backend=\(request.backend)",
+                "metal \(MetalSnapshot.line())",
+            ])
+            box.onProgress = { step, steps in
+                diag.appendLine("DIAG step \(step)/\(steps)")
+                onProgress(step, steps)
+            }
+            box.onPreview = { data, w, h, step in
+                diag.notePreview()
+                onPreview(data, w, h, step)
+            }
+            box.onLogLine = { line in
+                diag.appendLine(line)
+                onLogLine(line)
+            }
             defer { box.onProgress = nil; box.onPreview = nil; box.onLogLine = nil }
 
             var outRGB: UnsafeMutablePointer<UInt8>?
@@ -114,6 +146,7 @@ final class SDEngine: @unchecked Sendable {
             default: ("euler_a", nil)
             }
 
+            diag.waypoint("engine-call", detail: "sdw_generate")
             let rc: Int32 = request.modelPath.withCString { model in
                 request.prompt.withCString { prompt in
                     request.negativePrompt.withCString { negative in
@@ -154,11 +187,16 @@ final class SDEngine: @unchecked Sendable {
             }
             guard rc == 0, let outRGB else {
                 let message = String(cString: errBuf)
+                let text = message.isEmpty ? "generation failed (\(rc))" : message
+                diag.waypoint("generate-failed", detail: "rc=\(rc)")
+                diag.finish(outcome: "failed", errorText: text)
                 return .failure(NSError(domain: "SDEngine", code: Int(rc),
-                                        userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "generation failed (\(rc))" : message]))
+                                        userInfo: [NSLocalizedDescriptionKey: text]))
             }
             defer { sdw_free_image(outRGB) }
             let data = Data(bytes: outRGB, count: Int(outW * outH * 3))
+            diag.waypoint("generate-succeeded", detail: "\(outW)x\(outH)")
+            diag.finish(outcome: "success", errorText: nil)
             return .success(SDOutput(rgb: data, width: Int(outW), height: Int(outH)))
         }
     }

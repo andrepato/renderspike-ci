@@ -6,6 +6,7 @@
 #include "sd_wrapper.h"
 
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,6 +63,54 @@ void trail_push(const std::string & line, bool is_err) {
     if (is_err) g_last_err_line = line;
 }
 
+// Build 7 (RenderSpike diagnostics): the RESOLVED flash-attention
+// truth, harvested from the engine's own log lines as they stream
+// past — "ENC FA module=diffusion ... resolved=on/off" (per module,
+// model_runtime.cpp) and the probe's verdict line ("flash attention
+// auto: MTL0 -> on/off (probe: ...)"). Build 6 logged only the
+// REQUESTED mode ("auto"); when its fix was falsified on device
+// there was no way to tell which path the probe had actually
+// picked. The wrapper now tracks the last resolution per run and
+// re-emits it as an SDW RESOLVED line at generate exit.
+std::mutex g_resolved_mutex;
+std::string g_resolved_fa_diffusion;
+std::string g_fa_probe_line;
+
+void resolved_track(const std::string & line) {
+    if (line.find("ENC FA module=diffusion") != std::string::npos) {
+        const std::string key = "resolved=";
+        const size_t pos = line.find(key);
+        if (pos != std::string::npos) {
+            const size_t begin = pos + key.size();
+            size_t end = begin;
+            while (end < line.size() && !std::isspace(static_cast<unsigned char>(line[end]))) end++;
+            std::lock_guard<std::mutex> lock(g_resolved_mutex);
+            g_resolved_fa_diffusion = line.substr(begin, end - begin);
+        }
+    }
+    if (line.find("flash attention auto:") != std::string::npos) {
+        std::lock_guard<std::mutex> lock(g_resolved_mutex);
+        g_fa_probe_line = line;
+    }
+}
+
+void resolved_reset() {
+    std::lock_guard<std::mutex> lock(g_resolved_mutex);
+    g_resolved_fa_diffusion.clear();
+    g_fa_probe_line.clear();
+}
+
+void wlog_resolved() {
+    std::string fa, probe;
+    {
+        std::lock_guard<std::mutex> lock(g_resolved_mutex);
+        fa = g_resolved_fa_diffusion;
+        probe = g_fa_probe_line;
+    }
+    wlog("SDW RESOLVED flash_attn_diffusion=" + (fa.empty() ? std::string("unknown") : fa) +
+         " probe=" + (probe.empty() ? std::string("none") : probe));
+}
+
 // Build 11 (Claude C8): the memory figures at the wrapper's phase
 // boundaries — per-process headroom (what jetsam enforces), the app's
 // footprint, and the system-wide free+inactive the engine gate reads.
@@ -105,6 +154,7 @@ void on_sd_log(sd_log_level_t level, const char * text, void * /*data*/) {
     if (level == SD_LOG_ERROR || level == SD_LOG_WARN || line.find("DIAG") != std::string::npos) {
         trail_push(full, level == SD_LOG_ERROR);
     }
+    resolved_track(full);
     wlog(full);
 }
 // Build 6: g_ctx is read by sdw_cancel (any thread — Stop button,
@@ -310,6 +360,28 @@ int sdw_generate(const sdw_params_t * params,
          " vae_tile=" + std::to_string(params->vae_tile_size) +
          " auto_fit=default(on) mmap=on");
 
+    // Build 7 (RenderSpike diagnostics): maximum Metal verbosity
+    // for generate runs. GGML_METAL_GRAPH_DEBUG=1 makes the Metal
+    // backend log EVERY graph node as it is encoded (index, op,
+    // tensor name) at DEBUG level — unfiltered by ggml's logger —
+    // so when a command buffer faults, the record shows exactly
+    // which ops were encoded into it, in order, right before the
+    // synchronize error line (which carries the command buffer's
+    // own NSError text). Read by ggml-metal at context creation,
+    // so it is set here, before sd_ctx_create; an operator-set
+    // value (e.g. 2, which adds shapes) is respected. Logging
+    // only — it changes no execution behaviour. Note it is
+    // process-wide: a CLlama context created later in the same
+    // process would log its graphs too (harmless; the prompt
+    // assistant is unloaded during generation anyway).
+    {
+        const char * existing = getenv("GGML_METAL_GRAPH_DEBUG");
+        if (!existing || !existing[0]) setenv("GGML_METAL_GRAPH_DEBUG", "1", 1);
+        const char * now = getenv("GGML_METAL_GRAPH_DEBUG");
+        wlog(std::string("SDW DIAG ggml_metal_graph_debug=") + (now ? now : "?"));
+    }
+    resolved_reset();
+
     // Build 11 diagnostics: fingerprint the EXACT byte sequences the
     // engine will receive, so the run log can prove the wrapper, the
     // DGL prompt op and the Swift side all saw identical prompts
@@ -436,6 +508,12 @@ int sdw_generate(const sdw_params_t * params,
         const sd_status_t gen_status = sd_generate_image(ctx, img_opt, &result);
         wlog("DIAG phase=generate.exit status=" + std::to_string(static_cast<int>(gen_status)) +
              " result_null=" + (result ? "0" : "1"));
+        // Build 7: the resolved flash-attention truth for this
+        // run, harvested from the engine's own lines (see
+        // resolved_track) — emitted on BOTH the success and the
+        // failure path (the failure branch below gotos cleanup
+        // from inside this block, after this line).
+        wlog_resolved();
         if (gen_status != SD_STATUS_OK || !result) {
             if (g_cancelled.load()) {
                 if (err_buf && err_buf_len > 0) snprintf(err_buf, static_cast<size_t>(err_buf_len), "cancelled");

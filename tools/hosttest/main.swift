@@ -17,7 +17,7 @@ import Foundation
 // prompt-assistant Qwen catalogue pin (HF API size + LFS
 // SHA-256) and the PROMPT / NEGATIVE output parser.
 // Run with:
-//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift Sources/RenderSpikeApp/PromptAssistant.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
+//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift Sources/RenderSpikeApp/PromptAssistant.swift Sources/RenderSpikeApp/Diagnostics.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
 // Exits non-zero on the first failed expectation.
 
 var failures = 0
@@ -812,6 +812,118 @@ expect(improveMsgs[1].content.contains("blurry"),
        "script: improve mode carries the existing negative")
 expect(PromptAssistantScript.improveMessages(prompt: "x", negative: "")[1].content.contains("Current negative") == false,
        "script: improve mode omits an empty negative")
+
+// MARK: - Build 7: diagnostics summary extraction
+//
+// The lines below are shaped exactly as the wrapper re-emits
+// them: "SD <LVL> " prefix, engine text, " --- file:line"
+// origin suffix (ggml-origin lines carry a "ggml: " prefix
+// instead). The decisive facts for the falsified-FA diagnosis:
+// the RESOLVED mode (never the requested one), the probe
+// verdict, the runner failure line, the graph measure lines.
+
+let faOnLines = [
+    "SD INF ENC FA module=te component=clip mode=auto resolved=off --- dgl/models/model_runtime.cpp:437",
+    "SD INF flash attention auto: MTL0 -> on (probe: normal 12.345 ms, flash 9.876 ms) --- core/probe/flash_attn.cpp:102",
+    "SD INF ENC FA module=diffusion component=unet mode=auto resolved=on --- dgl/models/model_runtime.cpp:437",
+    "SD INF ENC exec desc=unet measure backend=MTL0 bytes=123456789 --- core/execution_engine.cpp:627",
+]
+let faOn = DiagSummary.summarize(lines: faOnLines)
+expect(faOn.diffusionFA == "on",
+       "diag: diffusion resolved=on extracted (te line ignored)")
+expect(faOn.probeVerdict == "MTL0 -> on (probe: normal 12.345 ms, flash 9.876 ms)",
+       "diag: probe verdict extracted, origin suffix stripped")
+expect(faOn.contextText.contains("diffusion=on") && faOn.contextText.contains("MTL0 -> on"),
+       "diag: context text carries resolved + probe")
+expect(faOn.execMeasures.count == 1 && faOn.execMeasures[0].contains("desc=unet"),
+       "diag: exec measure line kept")
+
+let faOffLines = [
+    "SD WRN flash attention auto: MTL0 -> off (probe failed: command buffer failed) --- core/probe/flash_attn.cpp:108",
+    "SD INF ENC FA module=diffusion component=unet mode=auto resolved=off --- dgl/models/model_runtime.cpp:437",
+    "SD ERR ENC runner 'unet' compute FAILED phase=engine_execute status=GGML status: error (operation failed)(-1) backend=MTL0 graph_nodes=5241 graph_leafs=-1 device_memory_error='' --- core/ggml_runner.cpp:282",
+]
+let faOff = DiagSummary.summarize(lines: faOffLines)
+expect(faOff.diffusionFA == "off",
+       "diag: diffusion resolved=off extracted")
+expect(faOff.probeVerdict?.contains("probe failed") == true,
+       "diag: failed-probe verdict kept")
+expect(faOff.runnerFailure?.contains("phase=engine_execute") == true
+       && faOff.runnerFailure?.contains("graph_nodes=5241") == true,
+       "diag: runner failure line captured whole")
+
+let faHardOff = DiagSummary.summarize(lines: [
+    "SD INF ENC FA module=diffusion component=unet mode=off resolved=off --- dgl/models/model_runtime.cpp:437",
+])
+expect(faHardOff.diffusionFA == "off" && faHardOff.probeVerdict == nil,
+       "diag: switch Off -> resolved=off, no probe line exists")
+
+let faLastWins = DiagSummary.summarize(lines: [
+    "SD INF ENC FA module=diffusion component=unet mode=auto resolved=on --- x:1",
+    "SD INF ENC FA module=diffusion component=unet mode=auto resolved=off --- x:1",
+])
+expect(faLastWins.diffusionFA == "off",
+       "diag: last ENC FA line wins (per-runner reconfigures)")
+
+let faNone = DiagSummary.summarize(lines: ["SD INF unrelated line"])
+expect(faNone.diffusionFA == nil && faNone.contextText.contains("unknown"),
+       "diag: no FA lines -> context says unknown, never guesses")
+
+expect(DiagSummary.token(after: "resolved=", in: "mode=auto resolved=on rest") == "on",
+       "diag: token extraction stops at whitespace")
+expect(DiagSummary.token(after: "resolved=", in: "nothing here") == nil,
+       "diag: token extraction misses cleanly")
+expect(DiagSummary.isInteresting("SD INF ENC FA module=diffusion resolved=on")
+       && DiagSummary.isInteresting("SDW CONFIG backend=metal")
+       && !DiagSummary.isInteresting("SD VRB ggml: some per-node debug line"),
+       "diag: interesting-line filter keeps signal, drops graph-debug flood")
+
+// MARK: - Build 7: diagnostics recorder round-trip
+
+let diagDir = tmp.appendingPathComponent("diagnostics", isDirectory: true)
+let recorder = GenerateDiagnostics(directory: diagDir)
+recorder.begin(header: ["=== RenderSpike generate diagnostics ===", "flash_attn_requested=auto"])
+recorder.appendLine("SD INF flash attention auto: MTL0 -> off (probe: normal 3.0 ms, flash 2.0 ms) --- core/probe/flash_attn.cpp:102")
+recorder.appendLine("SD INF ENC FA module=diffusion component=unet mode=auto resolved=off --- dgl/models/model_runtime.cpp:437")
+recorder.appendLine("SD VRB ggml: ggml_metal_graph_compute: node[  123] - FLASH_ATTN_EXT unet.attn")
+recorder.waypoint("engine-call", detail: "sdw_generate")
+let diagResult = recorder.finish(outcome: "failed",
+                                 errorText: "diffusion compute failed <- SD ERR ... ggml_runner.cpp:286\nsecond line of the error")
+expect(diagResult.diffusionFA == "off",
+       "diag recorder: finish returns the resolved summary")
+expect(recorder.lastSummary?.diffusionFA == "off" && recorder.lastOutcome == "failed",
+       "diag recorder: last summary/outcome stored for the failure context")
+let diagFile = recorder.latestFileURL()
+expect(diagFile != nil && FileManager.default.fileExists(atPath: diagFile!.path),
+       "diag recorder: record file exists after finish")
+let diagText = diagFile.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+expect(diagText.contains("flash_attn_requested=auto"),
+       "diag recorder: header persisted")
+expect(diagText.contains("FLASH_ATTN_EXT"),
+       "diag recorder: full engine stream persisted (incl. VRB graph lines)")
+expect(diagText.contains("DIAG-WAYPOINT engine-call"),
+       "diag recorder: waypoint persisted")
+expect(diagText.contains("resolved_flash_attn diffusion=off"),
+       "diag recorder: footer carries the RESOLVED mode")
+expect(diagText.contains("second line of the error"),
+       "diag recorder: full multi-line error text in the footer, untruncated")
+expect(diagText.contains("[+0."),
+       "diag recorder: lines carry elapsed stamps")
+
+// Pruning: begin() keeps only the newest records (4 old + new).
+for _ in 0..<6 {
+    recorder.begin(header: ["h"])
+    recorder.finish(outcome: "success", errorText: nil)
+}
+let keptRecords = (try? FileManager.default.contentsOfDirectory(atPath: diagDir.path))?
+    .filter { $0.hasPrefix("generate-") } ?? []
+expect(keptRecords.count == 5,
+       "diag recorder: records pruned to the last 5 (got \(keptRecords.count))")
+
+expect(!MetalSnapshot.line().isEmpty,
+       "diag: metal snapshot line formats on any platform")
+expect(DiagFormat.elapsed(1.5) == "+1.500s",
+       "diag: elapsed stamp format")
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)
