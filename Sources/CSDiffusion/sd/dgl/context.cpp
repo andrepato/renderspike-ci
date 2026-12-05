@@ -102,6 +102,7 @@ namespace sd::dgl {
                 {"eager_load", &models::ModelExecutionOptions::eager_load},
                 {"disable_prefetch", &models::ModelExecutionOptions::disable_prefetch},
                 {"disable_segmented_compute", &models::ModelExecutionOptions::disable_segmented_compute},
+                {"force_segmented_compute", &models::ModelExecutionOptions::force_segmented_compute},
             };
             auto flag = std::find_if(std::begin(flags), std::end(flags), [&](const auto& item) { return key == item.first; });
             if (flag == std::end(flags))

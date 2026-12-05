@@ -262,9 +262,17 @@ int sdw_generate(const sdw_params_t * params,
     sd_set_log_callback(on_sd_log, nullptr);
     sd_set_progress_callback(on_progress, nullptr);
     if (preview) {
-        // VAE-decoded preview every step: the PiP window shows the
-        // actual emerging image, not a latent projection.
-        sd_set_preview_callback(on_preview, "vae", 1, true, false, nullptr);
+        // VAE-decoded preview: the PiP window shows the actual
+        // emerging image, not a latent projection. Build 10: every
+        // 5th step, not every step — a tiled VAE decode per step is
+        // ~6 extra GPU bursts competing with the sampler (Claude
+        // review, Build 10), and the decode itself was the Build 9
+        // per-step error source. The preview decode now receives the
+        // same tiling configuration as the final decode (engine fix),
+        // and a decode that still cannot fit disables previews for
+        // the rest of the run with one INF line instead of an ERR
+        // per step.
+        sd_set_preview_callback(on_preview, "vae", 5, true, false, nullptr);
     } else {
         sd_set_preview_callback(nullptr, "none", 0, false, false, nullptr);
     }
@@ -300,6 +308,19 @@ int sdw_generate(const sdw_params_t * params,
         }
         if (sd_opt_set_bool(opt, "enable_mmap", true) != SD_STATUS_OK)
             wlog("SDW OPT REJECTED enable_mmap");
+        // Build 10 (RenderSpike): force segmented graph execution for
+        // the image context. The engine's own segmentation decision is
+        // memory-only; with the weight-fit ledger fixed (Build 9) the
+        // SDXL UNet "fits" monolithically, and one 5,661-node graph
+        // compute (~22 s on the iPad Pro M2) was killed mid-step by
+        // the iOS GPU watchdog (Build 9 record: command buffer status
+        // 5, "Impacting Interactivity"). Segmented execution — the
+        // behaviour the engine itself chose under memory pressure in
+        // Builds 7-9 — bounds each compute to one annotated block
+        // (17 UNet segments, observed <= ~2.3 s each). The video path
+        // builds its own ctx options and is NOT forced.
+        if (sd_opt_set_bool(opt, "force_segmented_compute", true) != SD_STATUS_OK)
+            wlog("SDW OPT REJECTED force_segmented_compute");
         if (backend && backend[0]) {
             if (sd_opt_set_string(opt, "backend", backend) != SD_STATUS_OK)
                 wlog("SDW OPT REJECTED backend");
@@ -357,6 +378,7 @@ int sdw_generate(const sdw_params_t * params,
          " wtype=" + (params->wtype ? params->wtype : "keep") +
          " rules=" + (params->tensor_type_rules ? params->tensor_type_rules : "none") +
          " flash_attn_mode=" + (params->flash_attn ? "auto" : "off") +
+         " segmented=forced" +
          " vae_tile=" + std::to_string(params->vae_tile_size) +
          " auto_fit=default(on) mmap=on");
 

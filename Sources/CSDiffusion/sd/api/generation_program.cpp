@@ -255,7 +255,14 @@ namespace sd::api {
             options["decode_only"] = true;
             preview_decoder        = "load_tae(" + literal(settings.taesd_path) + arguments(options) + ")";
         }
-        auto sample_options = cache_options(explicit_options) + ", observer = preview(decoder = " + preview_decoder + arguments({{"circular_x", image.circular_x}, {"circular_y", image.circular_y}}) + ")";
+        // Build 10 (RenderSpike): the preview observer receives the
+        // same axes fragment as vae_decode (circular axes + the image
+        // tiling configuration). Before this, preview(...) carried no
+        // tiling argument, so the per-step preview decode always ran
+        // with the VAE model's default (tiling disabled) and built the
+        // full-frame decode graph — which the fit check refused on
+        // every step of the Build 9 device run.
+        auto sample_options = cache_options(explicit_options) + ", observer = preview(decoder = " + preview_decoder + axes + ")";
         if (image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
             sample_options += ", extra_args = " + literal(image.sample_params.extra_sample_args);
         const auto to_vae            = sd_version_is_unet(definition.version) ? "unet_to_vae_latents" : "dit_to_vae_latents";

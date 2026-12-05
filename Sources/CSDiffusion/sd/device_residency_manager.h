@@ -79,6 +79,7 @@ public:
     virtual std::shared_ptr<sd::ExecutionEngine> execution_engine();
 
     virtual bool segmented_compute_enabled() const = 0;
+    virtual bool segmented_compute_forced() const { return false; }
     virtual bool prefetch_enabled() const          = 0;
     virtual bool retains_idle_weights() const { return false; }
     virtual size_t context_vram_limit(ggml_backend_t) const { return 0; }

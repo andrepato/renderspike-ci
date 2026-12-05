@@ -18,7 +18,12 @@
 #include "runtime/latent-preview.h"
 
 namespace sd::dgl::ops {
-    static void preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, sd_preview_cb_t step_callback, void* step_callback_data, bool is_noisy) {
+    // Returns false only when a VAE/TAE preview decode was attempted and
+    // produced nothing (e.g. the decode graph did not fit device
+    // memory); the session turns that into a one-time, clean
+    // degradation. All other outcomes (images delivered, projection
+    // preview, unsupported mode) return true.
+    static bool preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, sd_preview_cb_t step_callback, void* step_callback_data, bool is_noisy) {
         bool is_video           = preview_latent_tensor_is_video(latents);
         uint32_t dim            = is_video ? static_cast<uint32_t>(latents.shape()[3]) : static_cast<uint32_t>(latents.shape()[2]);
         const bool sefi         = sd_version_is_sefi_image(version);
@@ -46,7 +51,7 @@ namespace sd::dgl::ops {
                     latent_rgb_bias = ltxav_latent_rgb_bias;
                 } else {
                     LOG_WARN("No latent to RGB projection known for this model");
-                    return;
+                    return true;
                 }
             } else if (channels == 64) {
                 if (version == VERSION_QWEN_IMAGE_2_1) {
@@ -56,7 +61,7 @@ namespace sd::dgl::ops {
                     latent_alpha_bias = qwen21_latent_alpha_bias;
                 } else {
                     LOG_WARN("No latent to RGB projection known for this model");
-                    return;
+                    return true;
                 }
             } else if (channels == 48) {
                 if (sd_version_is_wan(version)) {
@@ -64,7 +69,7 @@ namespace sd::dgl::ops {
                     latent_rgb_bias = wan_22_latent_rgb_bias;
                 } else {
                     LOG_WARN("No latent to RGB projection known for this model");
-                    return;
+                    return true;
                 }
             } else if (channels == 24) {
                 if (sd_version_is_minimax_h3(version)) {
@@ -72,7 +77,7 @@ namespace sd::dgl::ops {
                     latent_rgb_bias = minimax_latent_rgb_bias;
                 } else {
                     LOG_WARN("No latent to RGB projection known for this model");
-                    return;
+                    return true;
                 }
             } else if (channels == 16) {
                 if (sd_version_is_sd3(version)) {
@@ -86,7 +91,7 @@ namespace sd::dgl::ops {
                     latent_rgb_bias = wan_21_latent_rgb_bias;
                 } else {
                     LOG_WARN("No latent to RGB projection known for this model");
-                    return;
+                    return true;
                 }
             } else if (channels == 4) {
                 if (sd_version_is_sdxl(version)) {
@@ -97,11 +102,11 @@ namespace sd::dgl::ops {
                     latent_rgb_bias = sd_latent_rgb_bias;
                 } else {
                     LOG_WARN("No latent to RGB projection known for this model");
-                    return;
+                    return true;
                 }
             } else if (channels != 3) {
                 LOG_WARN("No latent to RGB projection known for this model (dim = %d)", dim);
-                return;
+                return true;
             }
 
             uint32_t frames     = is_video ? static_cast<uint32_t>(_latents.shape()[2]) : 1;
@@ -117,7 +122,7 @@ namespace sd::dgl::ops {
                 images[i] = {img_width, img_height, img_channels, data.data() + i * stride};
             }
             sd::api::preview_images(step_callback, step, frames, images.data(), is_noisy, step_callback_data);
-            return;
+            return true;
         }
 
         if (decoder && (preview_mode == PREVIEW_VAE || preview_mode == PREVIEW_TAE)) {
@@ -125,8 +130,7 @@ namespace sd::dgl::ops {
             auto decoded     = decoder->first_stage_model->decode(decoder->n_threads, vae_latents, decoder->vae_tiling_params, is_video,
                                                                   decoder->circular_x, decoder->circular_y, true);
             if (decoded.empty()) {
-                LOG_ERROR("preview decode failed at step %d", step);
-                return;
+                return false;
             }
 
             is_video        = preview_latent_tensor_is_video(decoded);
@@ -140,7 +144,7 @@ namespace sd::dgl::ops {
             }
 
             sd::api::preview_images(step_callback, step, frames, images.data(), is_noisy, step_callback_data);
-            return;
+            return true;
         }
 
         if (preview_mode != PREVIEW_NONE) {
@@ -154,6 +158,8 @@ namespace sd::dgl::ops {
         preview_t mode_;
         bool circular_x_;
         bool circular_y_;
+        std::optional<sd::TilingConfig> tiling_;
+        bool vae_preview_unavailable_ = false;
 
         bool selected(const SamplingStep& step) const {
             if (!step.completes_step)
@@ -176,18 +182,37 @@ namespace sd::dgl::ops {
                 preview_image(step.index, latent, run_.dit.version(), mode, nullptr,
                               events.preview_callback(), &events, noisy);
             } else {
+                if (vae_preview_unavailable_)
+                    return;
                 models::Model::ExecutionScope model_scope(*decoder_);
                 model_scope.require_ready();
                 models::CircularAxesScope axes(*decoder_, circular_x_, circular_y_);
-                preview_image(step.index, latent, run_.dit.version(), mode, decoder_.get(),
-                              events.preview_callback(), &events, noisy);
+                // Build 10 (RenderSpike): apply the program's tiling
+                // configuration to the preview decode with the same
+                // save/restore semantics as VAETilingScope (ops/vae.cpp).
+                // Without it the decode read the VAE model's default —
+                // tiling disabled — and built the full-frame graph,
+                // which the fit check refused on every step.
+                const auto previous_tiling = decoder_->vae_tiling_params;
+                if (tiling_)
+                    decoder_->vae_tiling_params = *tiling_;
+                const bool shown = preview_image(step.index, latent, run_.dit.version(), mode, decoder_.get(),
+                                                 events.preview_callback(), &events, noisy);
+                decoder_->vae_tiling_params = previous_tiling;
+                if (!shown) {
+                    // Clean one-time degradation: no per-step ERR spam;
+                    // sampling continues without previews.
+                    vae_preview_unavailable_ = true;
+                    LOG_INFO("preview decode unavailable for this run (VAE decode produced no image); continuing without previews");
+                }
             }
             events.check_cancelled();
         }
 
     public:
-        PreviewSession(SamplingRun run, std::shared_ptr<models::VAE> decoder, preview_t mode, bool circular_x, bool circular_y)
-            : run_(run), decoder_(std::move(decoder)), mode_(mode), circular_x_(circular_x), circular_y_(circular_y) {}
+        PreviewSession(SamplingRun run, std::shared_ptr<models::VAE> decoder, preview_t mode, bool circular_x, bool circular_y,
+                       std::optional<sd::TilingConfig> tiling)
+            : run_(run), decoder_(std::move(decoder)), mode_(mode), circular_x_(circular_x), circular_y_(circular_y), tiling_(std::move(tiling)) {}
 
         void before_prediction(const SamplingStep& step, const Tensor<float>& x) override {
             if (!selected(step) || !run_.events.callbacks().noisy)
@@ -204,13 +229,14 @@ namespace sd::dgl::ops {
         }
     };
 
-    PreviewObserver::PreviewObserver(std::shared_ptr<models::VAE> decoder, bool circular_x, bool circular_y)
-        : decoder_(std::move(decoder)), circular_x_(circular_x), circular_y_(circular_y) {}
+    PreviewObserver::PreviewObserver(std::shared_ptr<models::VAE> decoder, bool circular_x, bool circular_y,
+                                     std::optional<sd::TilingConfig> tiling)
+        : decoder_(std::move(decoder)), circular_x_(circular_x), circular_y_(circular_y), tiling_(std::move(tiling)) {}
 
     std::unique_ptr<SamplingObserverSession> PreviewObserver::start(const SamplingRun& run) const {
         const auto& callbacks = run.events.callbacks();
         if (callbacks.mode == PREVIEW_NONE || !run.events.preview_callback() || (!callbacks.noisy && !callbacks.denoised))
             return {};
-        return std::make_unique<PreviewSession>(run, decoder_, decoder_ ? callbacks.mode : PREVIEW_PROJ, circular_x_, circular_y_);
+        return std::make_unique<PreviewSession>(run, decoder_, decoder_ ? callbacks.mode : PREVIEW_PROJ, circular_x_, circular_y_, tiling_);
     }
 }  // namespace sd::dgl::ops

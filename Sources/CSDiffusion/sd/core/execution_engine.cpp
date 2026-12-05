@@ -606,7 +606,22 @@ namespace sd {
                                   session_.segmented_compute_ &&
                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
         // An empty workspace request is a lower bound on the full graph's memory demand.
-        bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params, true);
+        // Build 10 (RenderSpike): forced segmentation is a configuration
+        // decision, not a memory one — the memory-only decision below
+        // cannot see command-buffer duration, and on iPadOS a single
+        // multi-thousand-node graph compute (~22 s on the M2) is killed
+        // by the GPU watchdog ("Impacting Interactivity") even when it
+        // fits memory comfortably. When forced, any graph with a
+        // graph-cut plan executes in its annotated segments (each a
+        // separate compute + synchronize), exactly as the engine
+        // already does under memory pressure.
+        bool segmented = can_segment && (session_.force_segmented_compute_ ||
+                                         !fits(memory_requests({{session_.backend_, 0}}, 0), params, true));
+        if (segmented && session_.force_segmented_compute_ && !session_.force_segment_logged_) {
+            session_.force_segment_logged_ = true;
+            LOG_INFO("%s segmented execution forced by configuration (%zu segments)",
+                     task_.description.c_str(), cached_plan.segments.size());
+        }
         ComputeWorkspace::Measurement full_measurement;
         if (!segmented) {
             full_measurement = measure(graph);
@@ -845,6 +860,7 @@ namespace sd {
           cut_cache_(backend),
           workspace_(backend),
           segmented_compute_(manager && manager->segmented_compute_enabled()),
+          force_segmented_compute_(manager && manager->segmented_compute_forced()),
           prefetch_enabled_(manager && manager->prefetch_enabled()) {
         GGML_ASSERT(backend_ != nullptr);
     }

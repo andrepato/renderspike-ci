@@ -73,6 +73,7 @@ private:
         bool enable_mmap_                = false;
         bool writable_mmap_              = false;
         bool segmented_compute_disabled_ = false;
+        bool segmented_compute_forced_   = false;
         bool prefetch_disabled_          = false;
         bool layer_split_                = false;
     };
@@ -290,6 +291,9 @@ public:
     void set_segmented_compute_disabled(bool disabled) {
         default_resource_.segmented_compute_disabled_ = disabled;
     }
+    void set_segmented_compute_forced(bool forced) {
+        default_resource_.segmented_compute_forced_ = forced;
+    }
     void set_prefetch_disabled(bool disabled) { default_resource_.prefetch_disabled_ = disabled; }
     void set_enable_mmap(bool enable_mmap) { default_resource_.enable_mmap_ = enable_mmap; }
     void set_writable_mmap(bool writable_mmap) { default_resource_.writable_mmap_ = writable_mmap; }
@@ -369,6 +373,7 @@ public:
                                        const std::vector<ggml_tensor*>& required_params,
                                        bool allow_reclamation) const override;
     bool segmented_compute_enabled() const override { return !default_resource_.segmented_compute_disabled_; }
+    bool segmented_compute_forced() const override { return default_resource_.segmented_compute_forced_; }
     bool prefetch_enabled() const override { return !default_resource_.prefetch_disabled_; }
     void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
     void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
@@ -449,6 +454,7 @@ public:
     }
     void set_enable_mmap(bool enabled) { resource().enable_mmap_ = enabled; }
     void set_segmented_compute_disabled(bool disabled) { resource().segmented_compute_disabled_ = disabled; }
+    void set_segmented_compute_forced(bool forced) { resource().segmented_compute_forced_ = forced; }
     void set_prefetch_disabled(bool disabled) { resource().prefetch_disabled_ = disabled; }
     void set_shared_weights(std::string key) { resource().shared_weights_key_ = std::move(key); }
     void set_split_buffer_type(ggml_backend_t backend, ggml_backend_buffer_type_t type, const std::vector<std::pair<ggml_backend_t, size_t>>& limits) {
@@ -477,6 +483,7 @@ public:
 
     std::shared_ptr<sd::ExecutionEngine> execution_engine() override { return manager_->execution_engine(); }
     bool segmented_compute_enabled() const override { return !resource().segmented_compute_disabled_; }
+    bool segmented_compute_forced() const override { return resource().segmented_compute_forced_; }
     bool prefetch_enabled() const override { return !resource().prefetch_disabled_; }
     bool retains_idle_weights() const override { return manager_->retains_idle_weights(); }
     size_t context_vram_limit(ggml_backend_t backend) const override { return manager_->max_vram_bytes(backend); }

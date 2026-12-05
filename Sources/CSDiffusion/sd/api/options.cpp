@@ -309,6 +309,7 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.boolean("enable_mmap", &sd::ContextConfig::enable_mmap);
     ctx.boolean("flash_attn", &sd::ContextConfig::flash_attn);
     ctx.boolean("force_sdxl_vae_conv_scale", &sd::ContextConfig::force_sdxl_vae_conv_scale);
+    ctx.boolean("force_segmented_compute", &sd::ContextConfig::force_segmented_compute);
     ctx.string("high_noise_diffusion_model_path", &sd::ContextConfig::high_noise_diffusion_model_path);
     ctx.number("linear_scale", &sd::ContextConfig::linear_scale, 0, std::numeric_limits<float>::max());
     ctx.string("llm_path", &sd::ContextConfig::llm_path);

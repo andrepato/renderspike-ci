@@ -59,6 +59,8 @@ namespace sd {
         bool started_                = false;
         bool executing_              = false;
         bool segmented_compute_      = false;
+        bool force_segmented_compute_ = false;
+        bool force_segment_logged_   = false;
         bool prefetch_enabled_       = false;
 
         size_t resident_bytes(ggml_backend_t backend) const;
