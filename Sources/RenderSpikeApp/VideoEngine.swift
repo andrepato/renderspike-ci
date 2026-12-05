@@ -63,6 +63,8 @@ final class VideoEngine: @unchecked Sendable {
 
             var outRGB: UnsafeMutablePointer<UInt8>?
             var outFrames: Int32 = 0
+            var outW: Int32 = 0
+            var outH: Int32 = 0
             var errBuf = [CChar](repeating: 0, count: 1024)
 
             let rc: Int32 = request.diffusionPath.withCString { diffusion in
@@ -89,7 +91,8 @@ final class VideoEngine: @unchecked Sendable {
                                         log: vidLogThunk)
                                     return sdw_generate_video(&params, vidProgressThunk,
                                                               Unmanaged.passUnretained(box).toOpaque(),
-                                                              &outRGB, &outFrames, &errBuf, 1024)
+                                                              &outRGB, &outFrames, &outW, &outH,
+                                                              &errBuf, 1024)
                                 }
                             }
                         }
@@ -102,10 +105,12 @@ final class VideoEngine: @unchecked Sendable {
                                         userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "video generation failed (\(rc))" : message]))
             }
             defer { sdw_free_image(outRGB) }
-            let frameBytes = request.width * request.height * 3
+            // The engine aligns sizes to the model grid — the
+            // wrapper returns the RESULT's dims; slice with those.
+            let frameBytes = Int(outW * outH * 3)
             let data = Data(bytes: outRGB, count: frameBytes * Int(outFrames))
             return .success(VideoOutput(framesRGB: data, frameCount: Int(outFrames),
-                                        width: request.width, height: request.height))
+                                        width: Int(outW), height: Int(outH)))
         }
     }
 

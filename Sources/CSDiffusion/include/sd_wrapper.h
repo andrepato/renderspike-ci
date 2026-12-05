@@ -116,13 +116,17 @@ typedef struct {
 } sdw_video_params_t;
 
 /// Blocking image-to-video generation. On success returns 0 and hands
-/// back a malloc'd buffer of *out_frames frames, each width*height*3
-/// packed interleaved RGB (free with sdw_free_image). On failure
-/// returns non-zero and writes the engine's error into err_buf.
+/// back a malloc'd buffer of *out_frames frames, each
+/// *out_width * *out_height * 3 packed interleaved RGB (free with
+/// sdw_free_image). The out dims are the RESULT's: the engine aligns
+/// sizes/frame counts to the model's grid, so never assume they
+/// equal the request. On failure returns non-zero and writes the
+/// engine's error into err_buf.
 int sdw_generate_video(const sdw_video_params_t * params,
                        sdw_progress_fn progress,
                        void * user_data,
                        uint8_t ** out_rgb, int * out_frames,
+                       int * out_width, int * out_height,
                        char * err_buf, int err_buf_len);
 
 /// Ask the in-flight sdw_generate_video to stop. Safe from any thread.
