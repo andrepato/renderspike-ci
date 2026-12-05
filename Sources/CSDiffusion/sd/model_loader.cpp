@@ -24,6 +24,7 @@
 #include "model_io/torch_zip_io.h"
 #include "model_loader.h"
 #include "runtime/imatrix.h"
+#include "shared_device_mmap.h"
 #include "stable-diffusion.h"
 
 #include "core/ggml_extend_backend.h"
@@ -965,7 +966,7 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
 }
 
 namespace {
-// Build 8: device wraps of an mmap'd model file are shared across
+// Build 8/9: device wraps of an mmap'd model file are shared across
 // ModelLoader instances. One checkpoint file backs several resources
 // (conditioner, diffusion, VAE), and each resource owns a ModelLoader
 // with its own device_mmbuffers cache. Before this sharing, every
@@ -977,9 +978,23 @@ namespace {
 // (13,233 MB), exceeding the Metal recommended working set
 // (10,923 MB), so reported free hit 0 and the first UNet segment
 // params buffer was refused (Build 7 device record, 2026-12-05).
-// The registry holds weak_ptrs only: a wrap lives exactly as long as
-// the loaders/tensor stores using it, and the next loader to need the
-// same file on the same device adopts it instead of wrapping again.
+//
+// Build 8 added a weak_ptr registry keyed by (file path, device), but
+// adoption NEVER fired on device (Build 8 record, 2026-12-05): the
+// SharedDeviceMmap was a local in buffer_for_file, publish stored only
+// a weak_ptr, and nothing else held a strong reference, so the entry
+// expired the moment publish returned and every later lookup silently
+// missed. Build 9 fixes the lifetime with ALIASING shared_ptrs: the
+// file_buffer / file_mmapped handed out (and stored in
+// device_mmbuffers / device_mmapped and in the MmapTensorStores) share
+// ownership of the SharedDeviceMmap itself, so the registry entry
+// lives exactly as long as any holder of the buffer or the mapping —
+// regardless of loader file-data invalidation — and teardown runs
+// through SharedDeviceMmap, whose members are declared mapping-then-
+// buffer so the buffer is freed before the mapping it views is
+// unmapped. Lookup outcomes are logged with their verdict
+// (shared_device_mmap.h) so a diagnostics record names its own
+// blocker instead of missing silently.
 struct SharedDeviceMmap {
     std::shared_ptr<MmapWrapper> mmapped;  // the mapping the buffer views
     std::shared_ptr<struct ggml_backend_buffer> buffer;
@@ -987,41 +1002,19 @@ struct SharedDeviceMmap {
     size_t max_tensor_size = 0;  // largest tensor the wrap was created for
 };
 
-std::mutex& shared_device_mmap_mutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::map<std::pair<std::string, ggml_backend_dev_t>, std::weak_ptr<SharedDeviceMmap>>& shared_device_mmap_registry() {
-    static std::map<std::pair<std::string, ggml_backend_dev_t>, std::weak_ptr<SharedDeviceMmap>> registry;
+SharedDeviceMmapRegistry<SharedDeviceMmap, ggml_backend_dev_t>& shared_device_mmap_registry() {
+    static SharedDeviceMmapRegistry<SharedDeviceMmap, ggml_backend_dev_t> registry;
     return registry;
 }
 
-// The live shared wrap for (path, device), when it views a mapping of
-// the same size and was created for a max tensor at least as large as
-// requested; nullptr otherwise.
-std::shared_ptr<SharedDeviceMmap> find_shared_device_mmap(const std::string& path,
-                                                          ggml_backend_dev_t device,
-                                                          size_t size,
-                                                          size_t max_tensor_size) {
-    std::lock_guard<std::mutex> lock(shared_device_mmap_mutex());
-    auto& registry = shared_device_mmap_registry();
-    auto it        = registry.find({path, device});
-    if (it == registry.end()) {
-        return nullptr;
-    }
-    auto wrap = it->second.lock();
-    if (!wrap || wrap->size != size || wrap->max_tensor_size < max_tensor_size) {
-        return nullptr;
-    }
-    return wrap;
-}
-
-void publish_shared_device_mmap(const std::string& path,
-                                ggml_backend_dev_t device,
-                                const std::shared_ptr<SharedDeviceMmap>& wrap) {
-    std::lock_guard<std::mutex> lock(shared_device_mmap_mutex());
-    shared_device_mmap_registry()[{path, device}] = wrap;
+// Hands out aliasing shared_ptrs owned by `wrap`: holders of the
+// buffer or the mapping keep the wrap (and with it the registry
+// entry) alive, without owning the ggml buffer directly.
+void shared_wrap_aliases(const std::shared_ptr<SharedDeviceMmap>& wrap,
+                         std::shared_ptr<struct ggml_backend_buffer>& file_buffer,
+                         std::shared_ptr<MmapWrapper>& file_mmapped) {
+    file_buffer  = std::shared_ptr<struct ggml_backend_buffer>(wrap, wrap->buffer.get());
+    file_mmapped = std::shared_ptr<MmapWrapper>(wrap, wrap->mmapped.get());
 }
 }  // namespace
 
@@ -1075,20 +1068,29 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
             for (const auto& ts : fdata.tensors) {
                 max_tensor_size = std::max(max_tensor_size, static_cast<size_t>(ts.nbytes()));
             }
-            // Build 8: adopt a live wrap of this same file on this device
+            // Build 9: adopt a live wrap of this same file on this device
             // created by another loader instead of wrapping the whole
             // file a second time (see SharedDeviceMmap above). Device
-            // wraps are read-only views, so writable mappings never share.
+            // wraps are read-only views, so writable mappings never
+            // share. Every lookup outcome is logged with its verdict so
+            // a diagnostics record names its own blocker (Build 8's
+            // registry missed silently and the second wrap killed the
+            // run).
             if (!writable_mmap) {
-                if (auto shared = find_shared_device_mmap(fdata.path, device, fdata.mmapped->size(), max_tensor_size)) {
-                    file_buffer                    = shared->buffer;
-                    file_mmapped                   = shared->mmapped;
+                auto lookup = shared_device_mmap_registry().find(fdata.path, device, fdata.mmapped->size(), max_tensor_size);
+                if (lookup.verdict == SharedWrapVerdict::Adopt) {
+                    shared_wrap_aliases(lookup.wrap, file_buffer, file_mmapped);
                     fdata.device_mmbuffers[device] = file_buffer;
                     fdata.device_mmapped[device]   = file_mmapped;
                     LOG_INFO("mmap: reusing shared device wrap of '%s' for %s",
                              fdata.path.c_str(), ggml_backend_dev_name(device));
                     return file_buffer.get();
                 }
+                LOG_INFO("mmap: shared device wrap lookup for '%s' on %s: %s (requested size=%zu max_tensor=%zu, entry size=%zu entry max_tensor=%zu); wrapping the file in a new device buffer",
+                         fdata.path.c_str(), ggml_backend_dev_name(device),
+                         shared_wrap_verdict_name(lookup.verdict),
+                         fdata.mmapped->size(), max_tensor_size,
+                         lookup.entry_size, lookup.entry_max_tensor_size);
             }
             ggml_backend_buffer_t buf = sd_backend_dev_buffer_from_host_ptr(device,
                                                                             fdata.mmapped->writable_data(),
@@ -1101,17 +1103,37 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
                 return nullptr;
             }
             LOG_INFO("mmap: mapped '%s' for %s", fdata.path.c_str(), ggml_backend_dev_name(device));
-            file_buffer                    = std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free);
-            fdata.device_mmbuffers[device] = file_buffer;
-            fdata.device_mmapped[device]   = fdata.mmapped;
             if (!writable_mmap) {
                 auto shared             = std::make_shared<SharedDeviceMmap>();
                 shared->mmapped         = fdata.mmapped;
-                shared->buffer          = file_buffer;
+                shared->buffer          = std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free);
                 shared->size            = fdata.mmapped->size();
                 shared->max_tensor_size = max_tensor_size;
-                publish_shared_device_mmap(fdata.path, device, shared);
+                auto published          = shared_device_mmap_registry().publish_or_adopt(fdata.path, device, shared);
+                // Hand out aliases owned by the EFFECTIVE wrap (ours, or
+                // the one registered while this wrap was being created):
+                // every holder then keeps the registry entry alive.
+                shared_wrap_aliases(published.wrap, file_buffer, file_mmapped);
+                fdata.device_mmbuffers[device] = file_buffer;
+                fdata.device_mmapped[device]   = file_mmapped;
+                if (published.adopted_existing) {
+                    LOG_INFO("mmap: reusing shared device wrap of '%s' for %s (registered while this loader was wrapping; the duplicate wrap is discarded)",
+                             fdata.path.c_str(), ggml_backend_dev_name(device));
+                } else if (published.published_new) {
+                    LOG_INFO("mmap: published shared device wrap of '%s' for %s (size=%zu, max_tensor=%zu)",
+                             fdata.path.c_str(), ggml_backend_dev_name(device),
+                             shared->size, shared->max_tensor_size);
+                } else {
+                    LOG_WARN("mmap: shared device wrap of '%s' for %s NOT registered: a live incompatible wrap holds the slot (%s, entry size=%zu entry max_tensor=%zu); this loader's wrap is private and is counted separately by the residency ledger",
+                             fdata.path.c_str(), ggml_backend_dev_name(device),
+                             shared_wrap_verdict_name(published.prior_verdict),
+                             published.entry_size, published.entry_max_tensor_size);
+                }
+                return file_buffer.get();
             }
+            file_buffer                    = std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free);
+            fdata.device_mmbuffers[device] = file_buffer;
+            fdata.device_mmapped[device]   = fdata.mmapped;
             return file_buffer.get();
         };
 
