@@ -16,8 +16,13 @@ import Foundation
 // signature) over synthetic headers. Build 6 adds: the
 // prompt-assistant Qwen catalogue pin (HF API size + LFS
 // SHA-256) and the PROMPT / NEGATIVE output parser.
+// Build 12 adds: the video init-frame conversion (PixelConvert
+// RGBA->RGB) and a fixture decode of a still in the app's own
+// saved format (RGB8 PNG, as GalleryStore writes) through that
+// conversion — the path whose 24-bit bitmap context made every
+// still "could not be decoded" on the Video tab.
 // Run with:
-//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift Sources/RenderSpikeApp/PromptAssistant.swift Sources/RenderSpikeApp/Diagnostics.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
+//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift Sources/RenderSpikeApp/PromptAssistant.swift Sources/RenderSpikeApp/Diagnostics.swift Sources/RenderSpikeApp/PixelConvert.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
 // Exits non-zero on the first failed expectation.
 
 var failures = 0
@@ -924,6 +929,127 @@ expect(!MetalSnapshot.line().isEmpty,
        "diag: metal snapshot line formats on any platform")
 expect(DiagFormat.elapsed(1.5) == "+1.500s",
        "diag: elapsed stamp format")
+
+// MARK: - Video init-frame conversion (Build 12)
+//
+// The Video tab decodes the selected still to packed RGB for the
+// Wan engine (ImageUtil.loadRGB -> PixelConvert). Build 12's bug:
+// loadRGB rendered into a 24-bit bitmap context, which
+// CoreGraphics does not support — it returned nil for every
+// still. The conversion half is pure and covered here, including
+// end-to-end over a fixture in the app's own saved-still format.
+
+func fixturePixel(_ x: Int, _ y: Int) -> (UInt8, UInt8, UInt8) {
+    (UInt8((x * 37 + y * 11) % 256), UInt8((x * 3 + y * 53) % 256), UInt8((x * 91 + y * 7) % 256))
+}
+
+// Direct conversion checks: alpha dropped verbatim, RGB copied
+// byte-for-byte regardless of the alpha value.
+do {
+    var rgba = Data()
+    for y in 0..<2 {
+        for x in 0..<3 {
+            let (r, g, b) = fixturePixel(x, y)
+            rgba.append(contentsOf: [r, g, b, UInt8((x + y * 3) * 40 % 256)])
+        }
+    }
+    let rgb = PixelConvert.rgb(fromRGBA: rgba, width: 3, height: 2)
+    expect(rgb?.count == 18, "pixelconvert: RGBA 3x2 -> 18 RGB bytes")
+    var expected = Data()
+    for y in 0..<2 { for x in 0..<3 { let (r, g, b) = fixturePixel(x, y); expected.append(contentsOf: [r, g, b]) } }
+    expect(rgb == expected, "pixelconvert: channels copied verbatim, alpha dropped")
+    expect(PixelConvert.rgb(fromRGBA: rgba, width: 3, height: 3) == nil,
+           "pixelconvert: size mismatch -> nil")
+    expect(PixelConvert.rgb(fromRGBA: Data(), width: 0, height: 2) == nil,
+           "pixelconvert: zero width -> nil")
+}
+
+// Fixture decode: tools/hosttest/fixtures/still-6x4.png is a
+// conforming PNG in the app's saved-still format (8-bit RGB,
+// colour type 2 — what GalleryStore.saveImage writes), generated
+// by make_fixture.py with stored IDAT blocks + filter-0 rows so
+// this minimal reader needs no inflate. It was verified at
+// generation time by PIL, an independent decoder.
+func readFixturePNG(_ url: URL) -> (rgb: Data, width: Int, height: Int)? {
+    guard let data = try? Data(contentsOf: url), data.count > 8 else { return nil }
+    let bytes = [UInt8](data)
+    guard Array(bytes[0..<8]) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] else { return nil }
+    var pos = 8
+    var width = 0, height = 0
+    var idat = Data()
+    while pos + 8 <= bytes.count {
+        let len = Int(bytes[pos]) << 24 | Int(bytes[pos + 1]) << 16 | Int(bytes[pos + 2]) << 8 | Int(bytes[pos + 3])
+        let type = String(bytes: bytes[(pos + 4)..<(pos + 8)], encoding: .ascii) ?? ""
+        let body = Array(bytes[(pos + 8)..<(pos + 8 + len)])
+        if type == "IHDR" {
+            width = Int(body[0]) << 24 | Int(body[1]) << 16 | Int(body[2]) << 8 | Int(body[3])
+            height = Int(body[4]) << 24 | Int(body[5]) << 16 | Int(body[6]) << 8 | Int(body[7])
+            guard body[8] == 8, body[9] == 2 else { return nil }  // 8-bit, colour type 2 (RGB)
+        } else if type == "IDAT" {
+            idat.append(contentsOf: body)
+        } else if type == "IEND" {
+            break
+        }
+        pos += 12 + len
+    }
+    // zlib stream of stored (uncompressed) blocks only.
+    let z = [UInt8](idat)
+    guard z.count > 2, z[0] == 0x78 else { return nil }
+    var zp = 2
+    var raw = Data()
+    var last = false
+    while !last {
+        guard zp < z.count else { return nil }
+        last = (z[zp] & 1) == 1
+        guard (z[zp] >> 1) & 3 == 0 else { return nil }  // stored block
+        zp += 1
+        guard zp + 4 <= z.count else { return nil }
+        let len = Int(z[zp]) | Int(z[zp + 1]) << 8
+        zp += 4  // LEN + NLEN
+        guard zp + len <= z.count else { return nil }
+        raw.append(contentsOf: z[zp..<(zp + len)])
+        zp += len
+    }
+    guard width > 0, height > 0, raw.count == height * (1 + width * 3) else { return nil }
+    var rgb = Data()
+    for y in 0..<height {
+        let rowStart = y * (1 + width * 3)
+        guard raw[rowStart] == 0 else { return nil }  // filter: none
+        rgb.append(raw[(rowStart + 1)..<(rowStart + 1 + width * 3)])
+    }
+    return (rgb, width, height)
+}
+
+do {
+    // #file is the path as passed to swiftc — relative to the
+    // app/ dir under the documented run command above (the suite
+    // has always been run from app/). The CWD-relative candidate
+    // covers the same invocation.
+    let fixtureCandidates = [
+        URL(fileURLWithPath: #file).deletingLastPathComponent()
+            .appendingPathComponent("fixtures/still-6x4.png"),
+        URL(fileURLWithPath: "tools/hosttest/fixtures/still-6x4.png"),
+    ]
+    let fixtureURL = fixtureCandidates.first { FileManager.default.fileExists(atPath: $0.path) } ?? fixtureCandidates[0]
+    let decoded = readFixturePNG(fixtureURL)
+    expect(decoded != nil, "fixture: saved-still PNG decodes")
+    if let decoded {
+        expect(decoded.width == 6 && decoded.height == 4,
+               "fixture: dims 6x4 (got \(decoded.width)x\(decoded.height))")
+        var expected = Data()
+        for y in 0..<4 { for x in 0..<6 { let (r, g, b) = fixturePixel(x, y); expected.append(contentsOf: [r, g, b]) } }
+        expect(decoded.rgb == expected, "fixture: decoded pixels match the generated pattern")
+        // The device path: platform decode yields RGBA (opaque
+        // still -> alpha 255), PixelConvert produces the engine's
+        // packed RGB. Must round-trip to the fixture's own pixels.
+        var rgba = Data()
+        for i in stride(from: 0, to: decoded.rgb.count, by: 3) {
+            rgba.append(contentsOf: [decoded.rgb[i], decoded.rgb[i + 1], decoded.rgb[i + 2], 255])
+        }
+        expect(PixelConvert.rgb(fromRGBA: rgba, width: decoded.width, height: decoded.height) == expected,
+               "fixture: RGBA round-trip through PixelConvert == saved-still pixels")
+    }
+}
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

@@ -230,16 +230,26 @@ struct VideoView: View {
         guard let entry = wanEntry, let still = selectedStill else { return }
         guard let loaded = ImageUtil.loadRGB(fromFile: still.fileURL) else {
             job.error = "The selected still could not be decoded."
+            RunLog.shared.append(kind: "video-failed",
+                                 summary: "still decode failed: \(still.fileName)")
             return
         }
-        func path(_ role: String) -> String {
-            let spec = entry.files.first { $0.role == role }!
+        func path(_ role: String) -> String? {
+            guard let spec = entry.files.first(where: { $0.role == role }) else { return nil }
             return ModelCatalog.url(forFile: spec.fileName).path
         }
+        guard let diffusionPath = path("checkpoint"),
+              let vaePath = path("vae"),
+              let llmPath = path("textEncoder") else {
+            job.error = "The video model set is incomplete."
+            RunLog.shared.append(kind: "video-failed",
+                                 summary: "wan set missing a role file (checkpoint/vae/textEncoder)")
+            return
+        }
         let request = VideoRequest(
-            diffusionPath: path("checkpoint"),
-            vaePath: path("vae"),
-            llmPath: path("textEncoder"),
+            diffusionPath: diffusionPath,
+            vaePath: vaePath,
+            llmPath: llmPath,
             prompt: motionPrompt,
             negativePrompt: "",
             initRGB: loaded.rgb,
