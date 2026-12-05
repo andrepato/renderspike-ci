@@ -30,6 +30,11 @@ struct ModelFileData {
     std::shared_ptr<struct ggml_backend_buffer> mmbuffer;
     // mmapped wrapped by devices that can use host memory in place (buffer_from_host_ptr)
     std::map<ggml_backend_dev_t, std::shared_ptr<struct ggml_backend_buffer>> device_mmbuffers;
+    // Build 8: the mapping each device_mmbuffers entry actually views. It
+    // differs from mmapped when the wrap was adopted from another loader's
+    // shared wrap (see ModelLoader::mmap_tensors); tensor stores must keep
+    // THAT mapping alive, not this loader's own.
+    std::map<ggml_backend_dev_t, std::shared_ptr<MmapWrapper>> device_mmapped;
     bool is_zip;
 };
 

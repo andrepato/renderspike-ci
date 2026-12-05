@@ -964,6 +964,67 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
     model_files_processed = true;
 }
 
+namespace {
+// Build 8: device wraps of an mmap'd model file are shared across
+// ModelLoader instances. One checkpoint file backs several resources
+// (conditioner, diffusion, VAE), and each resource owns a ModelLoader
+// with its own device_mmbuffers cache. Before this sharing, every
+// loader wrapped the WHOLE file into its own device buffer on first
+// use. The wraps are bytesNoCopy views over the same mapped pages
+// (ggml_metal_buffer_map), so the physical cost of a second wrap is
+// ~zero, but the model manager's residency ledger counts each wrap at
+// full file size: an SDXL checkpoint was tracked at 2x its 6,617 MiB
+// (13,233 MB), exceeding the Metal recommended working set
+// (10,923 MB), so reported free hit 0 and the first UNet segment
+// params buffer was refused (Build 7 device record, 2026-12-05).
+// The registry holds weak_ptrs only: a wrap lives exactly as long as
+// the loaders/tensor stores using it, and the next loader to need the
+// same file on the same device adopts it instead of wrapping again.
+struct SharedDeviceMmap {
+    std::shared_ptr<MmapWrapper> mmapped;  // the mapping the buffer views
+    std::shared_ptr<struct ggml_backend_buffer> buffer;
+    size_t size            = 0;  // mapping size the buffer was created over
+    size_t max_tensor_size = 0;  // largest tensor the wrap was created for
+};
+
+std::mutex& shared_device_mmap_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::map<std::pair<std::string, ggml_backend_dev_t>, std::weak_ptr<SharedDeviceMmap>>& shared_device_mmap_registry() {
+    static std::map<std::pair<std::string, ggml_backend_dev_t>, std::weak_ptr<SharedDeviceMmap>> registry;
+    return registry;
+}
+
+// The live shared wrap for (path, device), when it views a mapping of
+// the same size and was created for a max tensor at least as large as
+// requested; nullptr otherwise.
+std::shared_ptr<SharedDeviceMmap> find_shared_device_mmap(const std::string& path,
+                                                          ggml_backend_dev_t device,
+                                                          size_t size,
+                                                          size_t max_tensor_size) {
+    std::lock_guard<std::mutex> lock(shared_device_mmap_mutex());
+    auto& registry = shared_device_mmap_registry();
+    auto it        = registry.find({path, device});
+    if (it == registry.end()) {
+        return nullptr;
+    }
+    auto wrap = it->second.lock();
+    if (!wrap || wrap->size != size || wrap->max_tensor_size < max_tensor_size) {
+        return nullptr;
+    }
+    return wrap;
+}
+
+void publish_shared_device_mmap(const std::string& path,
+                                ggml_backend_dev_t device,
+                                const std::shared_ptr<SharedDeviceMmap>& wrap) {
+    std::lock_guard<std::mutex> lock(shared_device_mmap_mutex());
+    shared_device_mmap_registry()[{path, device}] = wrap;
+}
+}  // namespace
+
 std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                                        std::set<std::string> ignore_tensors,
                                                        bool writable_mmap,
@@ -991,7 +1052,11 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 
         // Wrapped on first use: a device buffer makes the whole file resident on that device.
         std::shared_ptr<struct ggml_backend_buffer> file_buffer = device == nullptr ? fdata.mmbuffer : nullptr;
-        bool file_unmappable                                    = false;
+        // The mapping file_buffer views; differs from fdata.mmapped when a
+        // wrap created by another loader is adopted (Build 8 sharing), and
+        // the tensor stores below must keep THAT mapping alive.
+        std::shared_ptr<MmapWrapper> file_mmapped = fdata.mmapped;
+        bool file_unmappable                      = false;
 
         auto buffer_for_file = [&]() -> ggml_backend_buffer_t {
             if (file_buffer || file_unmappable) {
@@ -1000,11 +1065,30 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
             auto cached = fdata.device_mmbuffers.find(device);
             if (cached != fdata.device_mmbuffers.end()) {
                 file_buffer = cached->second;
+                auto cached_mmapped = fdata.device_mmapped.find(device);
+                if (cached_mmapped != fdata.device_mmapped.end()) {
+                    file_mmapped = cached_mmapped->second;
+                }
                 return file_buffer.get();
             }
             size_t max_tensor_size = 0;
             for (const auto& ts : fdata.tensors) {
                 max_tensor_size = std::max(max_tensor_size, static_cast<size_t>(ts.nbytes()));
+            }
+            // Build 8: adopt a live wrap of this same file on this device
+            // created by another loader instead of wrapping the whole
+            // file a second time (see SharedDeviceMmap above). Device
+            // wraps are read-only views, so writable mappings never share.
+            if (!writable_mmap) {
+                if (auto shared = find_shared_device_mmap(fdata.path, device, fdata.mmapped->size(), max_tensor_size)) {
+                    file_buffer                    = shared->buffer;
+                    file_mmapped                   = shared->mmapped;
+                    fdata.device_mmbuffers[device] = file_buffer;
+                    fdata.device_mmapped[device]   = file_mmapped;
+                    LOG_INFO("mmap: reusing shared device wrap of '%s' for %s",
+                             fdata.path.c_str(), ggml_backend_dev_name(device));
+                    return file_buffer.get();
+                }
             }
             ggml_backend_buffer_t buf = sd_backend_dev_buffer_from_host_ptr(device,
                                                                             fdata.mmapped->writable_data(),
@@ -1019,6 +1103,15 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
             LOG_INFO("mmap: mapped '%s' for %s", fdata.path.c_str(), ggml_backend_dev_name(device));
             file_buffer                    = std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free);
             fdata.device_mmbuffers[device] = file_buffer;
+            fdata.device_mmapped[device]   = fdata.mmapped;
+            if (!writable_mmap) {
+                auto shared             = std::make_shared<SharedDeviceMmap>();
+                shared->mmapped         = fdata.mmapped;
+                shared->buffer          = file_buffer;
+                shared->size            = fdata.mmapped->size();
+                shared->max_tensor_size = max_tensor_size;
+                publish_shared_device_mmap(fdata.path, device, shared);
+            }
             return file_buffer.get();
         };
 
@@ -1085,7 +1178,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
         if (file_mapped_bytes > 0) {
             mapped_tensors += file_mapped_tensors;
             mapped_bytes += file_mapped_bytes;
-            result.push_back({fdata.mmapped, file_buffer});
+            result.push_back({file_mmapped, file_buffer});
         }
     }
 
