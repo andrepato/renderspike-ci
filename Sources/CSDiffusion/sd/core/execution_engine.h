@@ -34,6 +34,13 @@ namespace sd {
         ggml_status status = GGML_STATUS_FAILED;
         Tensor<float> output;
         std::string device_memory_error;
+        // Build 11: a GPU command-buffer failure occurred during
+        // this compute and the backend's latched error state was
+        // reset in place (see GraphExecution::execute_segment).
+        // Lets callers distinguish "compute failed on a poisoned
+        // backend, now recovered" from an ordinary failure — the
+        // VAE decode retry uses it to justify a smaller-tile retry.
+        bool gpu_fault_recovered = false;
     };
 
     class ExecutionSession {

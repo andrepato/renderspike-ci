@@ -541,13 +541,28 @@ namespace sd::backend_fit {
                                          ggml_status status,
                                          int latent_tile_size_w,
                                          int latent_tile_size_h,
-                                         int scale_factor) {
-        // Execution failures can leave the device unusable; tiling only helps with allocation failures.
-        if (status != GGML_STATUS_ALLOC_FAILED) {
+                                         int scale_factor,
+                                         bool gpu_fault_recovered) {
+        // Allocation failures retry with smaller tiles. Execution
+        // failures normally do not: an unrecovered device fault
+        // would just fail again, and tiling only helps with
+        // allocation failures. Build 11 changes one case — the
+        // execution engine now recovers from GPU command-buffer
+        // failures in place (backend error state reset + segment
+        // retry), so a FAILED status that arrived WITH a recovered
+        // fault means the in-segment retry was already spent on a
+        // healthy-again backend; one decode-level retry at halved
+        // tiles is then worthwhile, because smaller tiles are
+        // shorter command buffers — precisely what a watchdog
+        // kill calls for. Temporal tiling does not shorten
+        // command buffers, so the fault path always goes spatial.
+        const bool alloc_failure     = status == GGML_STATUS_ALLOC_FAILED;
+        const bool gpu_fault_failure = status == GGML_STATUS_FAILED && gpu_fault_recovered;
+        if (!alloc_failure && !gpu_fault_failure) {
             return false;
         }
         const char* retry_mode = nullptr;
-        if (prefer_temporal_tiling && !tiling_params.temporal_tiling) {
+        if (alloc_failure && prefer_temporal_tiling && !tiling_params.temporal_tiling) {
             tiling_params.temporal_tiling = true;
             retry_mode                    = tiling_params.enabled ? "spatial+temporal" : "temporal";
         } else {
@@ -573,8 +588,13 @@ namespace sd::backend_fit {
                      tiling_params.tile_size_w, tiling_params.tile_size_h);
         }
 
-        LOG_WARN("VAE decode ran out of memory; retrying with %s tiling",
-                 retry_mode);
+        if (alloc_failure) {
+            LOG_WARN("VAE decode ran out of memory; retrying with %s tiling",
+                     retry_mode);
+        } else {
+            LOG_WARN("VAE decode failed after a GPU command-buffer failure (backend recovered in place); retrying with %s tiling",
+                     retry_mode);
+        }
         return true;
     }
 

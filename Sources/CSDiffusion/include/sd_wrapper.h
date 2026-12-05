@@ -69,6 +69,13 @@ typedef struct {
     const char * sampler_method;   // img "sample.method"
     const char * sampler_scheduler;// img "sample.scheduler"
     sdw_log_fn log;                // engine log sink (may be NULL)
+    // Build 11: != 0 → GGML_METAL_GRAPH_DEBUG=1 for this generate
+    // (per-node Metal encode logging in the diagnostics record).
+    // Default 0: the logging path costs ~ms per graph node through
+    // the log callback and dominated per-step time on device
+    // (Build 10 record: 60,070 encode lines, ~18 s/step). It is a
+    // diagnostics-only switch now, off in normal runs.
+    int graph_debug;
 } sdw_params_t;
 
 /// Blocking text-to-image generation (Euler a, CFG via

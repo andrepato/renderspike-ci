@@ -6,6 +6,7 @@
 
 #include "api/tensor.h"
 #include "core/ggml_tensor_utils.h"
+#include "core/gpu_fault.h"
 #include "dgl/models/circular_axes.h"
 #include "dgl/models/diffusion_prediction.h"
 #include "dgl/models/dit.h"
@@ -184,6 +185,18 @@ namespace sd::dgl::ops {
             } else {
                 if (vae_preview_unavailable_)
                     return;
+                // Build 11: after a recovered GPU command-buffer
+                // failure, GPU (VAE/TAE) previews stay off for the
+                // rest of the run — a preview must never again be
+                // in a position to endanger sampling (Build 10: a
+                // preview tile's watchdog kill poisoned the
+                // backend and killed the run). Proj previews are
+                // CPU-only, cannot fault, and are not gated.
+                if (sd::gpu_fault::seen()) {
+                    vae_preview_unavailable_ = true;
+                    LOG_INFO("previews disabled for this run after a GPU command-buffer failure; continuing without previews");
+                    return;
+                }
                 models::Model::ExecutionScope model_scope(*decoder_);
                 model_scope.require_ready();
                 models::CircularAxesScope axes(*decoder_, circular_x_, circular_y_);

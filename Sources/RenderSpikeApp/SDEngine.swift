@@ -53,6 +53,13 @@ struct SDRequest: Sendable {
     /// prime suspect in the on-device UNet engine_execute failure
     /// (see sd_wrapper.cpp).
     var flashAttn: Bool = true
+    /// Build 11: per-node Metal graph-debug logging
+    /// (GGML_METAL_GRAPH_DEBUG). Diagnostics-only: Build 10's
+    /// device record showed the per-node encode log path
+    /// dominating per-step time (~18 s/step, 60,070 lines for a
+    /// 15-step partial run). Off in normal runs; the Create
+    /// settings toggle turns it on for a diagnostics run.
+    var graphDebug: Bool = false
 
     /// One-line run context appended to a surfaced generation
     /// failure (Build 6): everything needed to diagnose the run
@@ -117,7 +124,7 @@ final class SDEngine: @unchecked Sendable {
                 "prompt=\(request.prompt)",
                 "negative=\(request.negativePrompt)",
                 "size=\(request.width)x\(request.height) steps=\(request.steps) seed=\(request.seed) cfg=\(request.cfgScale) sampler=\(request.sampler)",
-                "flash_attn_requested=\(request.flashAttn ? "auto" : "off") backend=\(request.backend)",
+                "flash_attn_requested=\(request.flashAttn ? "auto" : "off") backend=\(request.backend) graph_debug=\(request.graphDebug ? "on" : "off")",
                 "metal \(MetalSnapshot.line())",
             ])
             box.onProgress = { step, steps in
@@ -171,7 +178,8 @@ final class SDEngine: @unchecked Sendable {
                                             lora_multiplier: request.loraStrength,
                                             sampler_method: method,
                                             sampler_scheduler: scheduler,
-                                            log: sdLogThunk)
+                                            log: sdLogThunk,
+                                            graph_debug: request.graphDebug ? 1 : 0)
                                         return sdw_generate(&params, sdProgressThunk, sdPreviewThunk,
                                                             Unmanaged.passUnretained(box).toOpaque(),
                                                             &outRGB, &outW, &outH, &errBuf, 1024)

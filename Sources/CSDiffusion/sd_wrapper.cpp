@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <deque>
 
+#include "core/gpu_fault.h"
 #include "core/sha256.h"
 #include "ggml.h"
 
@@ -255,6 +256,10 @@ int sdw_generate(const sdw_params_t * params,
     g_log = params->log;
     g_user = user_data;
     g_cancelled = false;
+    // Build 11: the GPU-fault record is per-generate (it gates GPU
+    // previews for the rest of the run once a command-buffer
+    // failure has been recovered from).
+    sd::gpu_fault::reset();
 
     // Engine logs from here on land in the run log (component load
     // order, residency plan, decode) — installed before ctx creation
@@ -262,17 +267,23 @@ int sdw_generate(const sdw_params_t * params,
     sd_set_log_callback(on_sd_log, nullptr);
     sd_set_progress_callback(on_progress, nullptr);
     if (preview) {
-        // VAE-decoded preview: the PiP window shows the actual
-        // emerging image, not a latent projection. Build 10: every
-        // 5th step, not every step — a tiled VAE decode per step is
-        // ~6 extra GPU bursts competing with the sampler (Claude
-        // review, Build 10), and the decode itself was the Build 9
-        // per-step error source. The preview decode now receives the
-        // same tiling configuration as the final decode (engine fix),
-        // and a decode that still cannot fit disables previews for
-        // the rest of the run with one INF line instead of an ERR
-        // per step.
-        sd_set_preview_callback(on_preview, "vae", 5, true, false, nullptr);
+        // Build 11: latent-projection preview ("proj") — a pure-CPU
+        // latent→RGB projection in the engine (preview.cpp's
+        // PREVIEW_PROJ branch; SDXL uses sdxl_latent_rgb_proj). Zero
+        // GPU work: it cannot contend with the sampler, cannot be
+        // watchdog-killed, and cannot poison the Metal backend.
+        // Build 10 deliberately chose VAE-decoded previews (the
+        // actual emerging image); its device record reversed that
+        // call — a preview step cost ~70 s of tiled VAE decoding
+        // (step 9→10 gap), and the step-15 preview tile's command
+        // buffer was watchdog-killed, latching the backend error
+        // state that then killed the whole run. The real tiled VAE
+        // decode now runs exactly once per generate: the final
+        // image. Interval stays 5; the frame is latent-resolution
+        // (104×152 at 832×1216), upscaled by the app's PiP view.
+        if (sd_set_preview_callback(on_preview, "proj", 5, true, false, nullptr) != SD_STATUS_OK) {
+            wlog("SDW preview callback registration (proj) was refused");
+        }
     } else {
         sd_set_preview_callback(nullptr, "none", 0, false, false, nullptr);
     }
@@ -382,23 +393,30 @@ int sdw_generate(const sdw_params_t * params,
          " vae_tile=" + std::to_string(params->vae_tile_size) +
          " auto_fit=default(on) mmap=on");
 
-    // Build 7 (RenderSpike diagnostics): maximum Metal verbosity
-    // for generate runs. GGML_METAL_GRAPH_DEBUG=1 makes the Metal
-    // backend log EVERY graph node as it is encoded (index, op,
-    // tensor name) at DEBUG level — unfiltered by ggml's logger —
-    // so when a command buffer faults, the record shows exactly
-    // which ops were encoded into it, in order, right before the
-    // synchronize error line (which carries the command buffer's
-    // own NSError text). Read by ggml-metal at context creation,
-    // so it is set here, before sd_ctx_create; an operator-set
-    // value (e.g. 2, which adds shapes) is respected. Logging
-    // only — it changes no execution behaviour. Note it is
-    // process-wide: a CLlama context created later in the same
-    // process would log its graphs too (harmless; the prompt
-    // assistant is unloaded during generation anyway).
+    // Build 7 turned GGML_METAL_GRAPH_DEBUG on unconditionally so a
+    // faulting command buffer's node list landed in the record.
+    // Build 11: OFF by default — the Build 10 device record carried
+    // 60,070 per-node encode lines for a 15-step partial run, the
+    // encode timestamps spanned each segment's whole window, and
+    // steady-state steps cost ~18 s against ~3 ms of segment prep:
+    // the per-node log path (ggml_log → sd callback → this wrapper
+    // → the Swift recorder) is the dominant per-step cost, paid by
+    // every graph in every configuration. The switch is now the
+    // app's explicit diagnostics toggle (params->graph_debug): on
+    // request we set 1 (an operator-set value such as 2, which
+    // adds shapes, is respected); otherwise we pin 0 so a previous
+    // in-process run cannot leave it on. Read by ggml-metal at
+    // context creation, so it is set here, before sd_ctx_create.
+    // Everything else in the record (waypoints, measure lines,
+    // registry verdicts, resolved-FA footer, FAILTRAIL) is
+    // unaffected. Process-wide, as before.
     {
-        const char * existing = getenv("GGML_METAL_GRAPH_DEBUG");
-        if (!existing || !existing[0]) setenv("GGML_METAL_GRAPH_DEBUG", "1", 1);
+        if (params->graph_debug) {
+            const char * existing = getenv("GGML_METAL_GRAPH_DEBUG");
+            if (!existing || !existing[0]) setenv("GGML_METAL_GRAPH_DEBUG", "1", 1);
+        } else {
+            setenv("GGML_METAL_GRAPH_DEBUG", "0", 1);
+        }
         const char * now = getenv("GGML_METAL_GRAPH_DEBUG");
         wlog(std::string("SDW DIAG ggml_metal_graph_debug=") + (now ? now : "?"));
     }
@@ -659,6 +677,7 @@ int sdw_generate_video(const sdw_video_params_t * params,
     g_vid_log = params->log;
     g_vid_user = user_data;
     g_vid_cancelled = false;
+    sd::gpu_fault::reset();
     // on_sd_log (shared with the image path) reads g_log/g_user;
     // jobs are serialised, so point them at this run's sink too.
     g_log = params->log;

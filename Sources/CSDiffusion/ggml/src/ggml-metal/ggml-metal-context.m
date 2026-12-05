@@ -308,6 +308,50 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
     ggml_metal_reap_completed(ctx);
 }
 
+// Build 11 (RenderSpike): see ggml-metal-context.h for the contract.
+bool ggml_metal_context_has_error(ggml_metal_t ctx) {
+    return ctx->has_error;
+}
+
+bool ggml_metal_context_reset_error(ggml_metal_t ctx) {
+    if (!ctx->has_error) {
+        return false;
+    }
+    // Drain: synchronize waits for cmd_buf_last (the queue is
+    // serial, so every earlier submission has completed too) and
+    // re-checks the graph command buffers. On the failure path it
+    // returns early with has_error still latched and without
+    // reaping, so reap explicitly afterwards: an errored ext
+    // buffer left in cmd_bufs_ext would re-latch has_error on the
+    // next reap (see ggml_metal_reap_completed). Ext buffers are
+    // waited on individually first (all were submitted to the
+    // same serial queue, so each wait is bounded by work already
+    // submitted), which guarantees the reap below walks the whole
+    // list instead of stopping at a still-executing buffer. Only
+    // then is the latch cleared.
+    ggml_metal_synchronize(ctx);
+    for (id<MTLCommandBuffer> cmd_buf in ctx->cmd_bufs_ext) {
+        [cmd_buf waitUntilCompleted];
+    }
+    ggml_metal_reap_completed(ctx);
+    // Release the graph command-buffer slots (same release-on-replace
+    // ownership graph_compute uses): as long as a slot still holds
+    // the errored buffer, the NEXT ggml_metal_synchronize would
+    // re-inspect it and re-latch has_error before any new compute
+    // replaces it. cmd_buf_last is a non-owning alias of the main
+    // slot's buffer, so it must be cleared too.
+    for (int i = 0; i <= ctx->n_cb; ++i) {
+        if (ctx->cmd_bufs[i].obj) {
+            [ctx->cmd_bufs[i].obj release];
+            ctx->cmd_bufs[i].obj = nil;
+        }
+    }
+    ctx->cmd_buf_last = nil;
+    ctx->has_error = false;
+    GGML_LOG_INFO("%s: cleared latched command-buffer error state after drain; backend usable again\n", __func__);
+    return true;
+}
+
 enum ggml_status ggml_metal_ext_submit(ggml_metal_t ctx, ggml_ext_metal_encode_fn encode, void * user_data) {
     ggml_metal_reap_completed(ctx);
     if (ctx->has_error || !encode) {

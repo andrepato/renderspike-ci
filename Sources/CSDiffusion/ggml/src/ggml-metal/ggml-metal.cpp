@@ -733,6 +733,29 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
     ggml_metal_capture_next_compute(ctx);
 }
 
+// Build 11 (RenderSpike): unlike the neighbouring wrappers these
+// do not assert — the sd execution engine calls them speculatively
+// on whatever backend a failed compute ran on.
+bool ggml_backend_metal_has_error(ggml_backend_t backend) {
+    if (!ggml_backend_is_metal(backend)) {
+        return false;
+    }
+
+    ggml_metal_t ctx = (ggml_metal_t)backend->context;
+
+    return ggml_metal_context_has_error(ctx);
+}
+
+bool ggml_backend_metal_reset_error(ggml_backend_t backend) {
+    if (!ggml_backend_is_metal(backend)) {
+        return false;
+    }
+
+    ggml_metal_t ctx = (ggml_metal_t)backend->context;
+
+    return ggml_metal_context_reset_error(ctx);
+}
+
 // backend device
 
 static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {
@@ -1063,6 +1086,12 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_metal_has_error") == 0) {
+        return (void *)ggml_backend_metal_has_error;
+    }
+    if (strcmp(name, "ggml_backend_metal_reset_error") == 0) {
+        return (void *)ggml_backend_metal_reset_error;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

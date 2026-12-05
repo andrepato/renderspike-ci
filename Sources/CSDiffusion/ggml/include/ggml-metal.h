@@ -54,6 +54,14 @@ GGML_BACKEND_API bool ggml_backend_metal_supports_family(ggml_backend_t backend,
 // capture all command buffers committed the next time `ggml_backend_graph_compute` is called
 GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t backend);
 
+// Build 11 (RenderSpike): command-buffer failure recovery — see
+// ggml_metal_context_reset_error in ggml-metal-context.h for the
+// contract. has_error reports the latched error state;
+// reset_error drains the queue and clears it (returns false when
+// the backend is not Metal or no error was latched).
+GGML_BACKEND_API bool ggml_backend_metal_has_error(ggml_backend_t backend);
+GGML_BACKEND_API bool ggml_backend_metal_reset_error(ggml_backend_t backend);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
 
 #ifdef __cplusplus

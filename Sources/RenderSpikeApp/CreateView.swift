@@ -124,6 +124,7 @@ struct CreateView: View {
     /// flash attention (decomposed path guaranteed, no probing)
     /// — the decisive A/B for the UNet engine_execute failure.
     @AppStorage("diagFlashAttnMode") private var flashAttnMode = "auto"
+    @AppStorage("diagGraphDebug") private var graphDebug = false
     @State private var latestDiagURL: URL?
 
     private let sizes: [(label: String, w: Int, h: Int)] = [
@@ -205,6 +206,11 @@ struct CreateView: View {
                         }
                         .pickerStyle(.segmented)
                         Text("Diagnostic switch. Auto: the engine probes the GPU and picks its attention path. Off: flash attention hard-disabled — the decomposed path, no probing. The resolved path is recorded in Diagnostics.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Graph debug logging", isOn: $graphDebug)
+                        Text("Diagnostic switch. Logs every GPU graph node into the Diagnostics record — needed to see exactly what a faulting command buffer contained, but it slows generation down heavily. Leave off for normal runs.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Toggle("Random seed", isOn: $randomSeed)
@@ -290,6 +296,7 @@ struct CreateView: View {
             cfgScale: Float(cfg),
             sampler: sampler,
             flashAttn: flashAttnMode == "auto",
+            graphDebug: graphDebug,
             loraPath: loraPath,
             loraStrength: Float(loraWeight))
         job.start(request: request, modelName: entry.name,

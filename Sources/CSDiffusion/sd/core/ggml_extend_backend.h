@@ -103,6 +103,15 @@ ggml_backend_t sd_backend_cpu_init();
 bool sd_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads);
 void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled);
 void sd_backend_clear_buffer_cache(ggml_backend_t backend);
+// Build 11 (RenderSpike): Metal command-buffer failure recovery,
+// resolved through the backend registry's proc-address table (the
+// same mechanism as the buffer-cache controls above), so non-Metal
+// backends simply report false. has_error reports the latched
+// error state a failed command buffer leaves behind;
+// reset_error drains the queue and clears it — see
+// ggml_metal_context_reset_error for the contract.
+bool sd_backend_metal_has_error(ggml_backend_t backend);
+bool sd_backend_metal_reset_error(ggml_backend_t backend);
 
 std::string sd_backend_resolve_name(const std::string& name);
 bool sd_parse_backend_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error);

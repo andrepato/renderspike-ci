@@ -140,6 +140,7 @@ private:
     std::shared_ptr<sd::ExecutionEngine> execution_engine_;
     sd::ExecutionSession& execution_session_;
     ggml_status last_compute_status_ = GGML_STATUS_SUCCESS;
+    bool last_compute_gpu_fault_     = false;
     std::string device_memory_error_;
 
 protected:
@@ -302,6 +303,10 @@ public:
                                              const std::function<bool()>& read_outputs = {});
 
     ggml_status last_compute_status() const { return last_compute_status_; }
+    // Build 11: true when the last compute saw a GPU command-buffer
+    // failure that the engine recovered from in place (backend
+    // error state reset + segment retry). See ComputeResult.
+    bool last_compute_gpu_fault() const { return last_compute_gpu_fault_; }
     const std::string& device_memory_error() const { return device_memory_error_; }
     void clear_device_memory_error() { device_memory_error_.clear(); }
 

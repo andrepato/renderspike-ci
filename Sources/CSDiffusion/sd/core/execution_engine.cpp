@@ -8,6 +8,7 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_tensor_utils.h"
+#include "core/gpu_fault.h"
 #include "core/layer_split_partition.h"
 #include "core/segment_graph_bindings.h"
 #include "core/segment_weight_pipeline.h"
@@ -31,6 +32,10 @@ namespace sd {
         ggml_status last_compute_status_ = GGML_STATUS_FAILED;
         Tensor<float> output_;
         std::string device_memory_error_;
+        // Build 11: set when execute_segment recovered from a GPU
+        // command-buffer failure (backend error state reset + one
+        // retry). Rides ComputeResult to the runner.
+        bool gpu_fault_recovered_ = false;
 
         using GraphCutPlan = ggml_graph_cut::Plan;
         ggml_tensor* canonical_param_tensor(ggml_tensor* tensor);
@@ -74,9 +79,9 @@ namespace sd {
 
         ComputeResult run() {
             if (!execute_graph(task_.graph, task_.n_threads, task_.no_return, task_.read_outputs)) {
-                return {last_compute_status_, {}, std::move(device_memory_error_)};
+                return {last_compute_status_, {}, std::move(device_memory_error_), gpu_fault_recovered_};
             }
-            return {GGML_STATUS_SUCCESS, std::move(output_), {}};
+            return {GGML_STATUS_SUCCESS, std::move(output_), {}, gpu_fault_recovered_};
         }
     };
 
@@ -529,22 +534,81 @@ namespace sd {
             const std::function<void()>& callback;
             bool invoked = false;
         } before_compute{session_.backend_, on_before_compute};
-        ggml_backend_sched_set_compute_callback(
-            scheduler, [](ggml_backend_t backend, void* data) {
-                auto& hook = *static_cast<BeforeComputeCallback*>(data);
-                if (backend == hook.backend && !hook.invoked) {
-                    hook.invoked = true;
-                    hook.callback();
-                }
-            },
-            &before_compute);
-        const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
-        ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
-#else
-        on_before_compute();
-        const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
 #endif
-        session_.workspace_.synchronize();
+        // Build 11 (RenderSpike): one compute attempt = arm the
+        // before-compute hook, submit, disarm, synchronize. The
+        // hook object is shared across attempts: its `invoked`
+        // guard keeps the weight-prefetch submission single-shot
+        // even when a recovery retry re-encodes the graph (if the
+        // first attempt was refused before encoding, the hook
+        // simply fires on the retry instead).
+        [[maybe_unused]] bool upstream_before_compute_invoked = false;
+        auto attempt_compute = [&]() {
+#ifndef SD_USE_UPSTREAM_GGML
+            ggml_backend_sched_set_compute_callback(
+                scheduler, [](ggml_backend_t backend, void* data) {
+                    auto& hook = *static_cast<BeforeComputeCallback*>(data);
+                    if (backend == hook.backend && !hook.invoked) {
+                        hook.invoked = true;
+                        hook.callback();
+                    }
+                },
+                &before_compute);
+            const auto attempt_status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+            ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+#else
+            if (!upstream_before_compute_invoked) {
+                upstream_before_compute_invoked = true;
+                on_before_compute();
+            }
+            const auto attempt_status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+#endif
+            session_.workspace_.synchronize();
+            return attempt_status;
+        };
+        auto status = attempt_compute();
+        // Build 11: GPU command-buffer failure isolation. A killed
+        // command buffer (iOS watchdog: status 5, "Impacting
+        // Interactivity") latches the Metal backend's error state;
+        // without recovery every later compute in the process
+        // refuses at entry and one bad buffer kills the whole run
+        // (Build 10: a step-15 PREVIEW tile's kill poisoned the
+        // backend and the next UNet exec died on it). The latch is
+        // checked even when the sched reported SUCCESS — the
+        // failing buffer may belong to this compute while the
+        // submission itself returned success, and then this
+        // segment's outputs are garbage and must be recomputed.
+        // Recovery: drain + clear the latch in place (the backend
+        // cannot be recreated mid-run — every buffer, including
+        // the shared checkpoint wrap, is allocated on it), then
+        // recompute THIS segment once. The graph's inputs are
+        // re-uploaded first: inputs bound from the cut cache are
+        // external buffers a compute never writes, but INPUT-
+        // flagged tensors the scheduler allocated can be
+        // overwritten in place by the failed compute (ggml-alloc
+        // reuses a single-child parent's memory). One recovery per
+        // segment exec; a second failure propagates as before.
+        if (sd_backend_metal_has_error(session_.backend_)) {
+            if (sd_backend_metal_reset_error(session_.backend_)) {
+                gpu_fault_recovered_ = true;
+                gpu_fault::note_recovered();
+                LOG_WARN("%s compute hit a GPU command-buffer failure (status %s); backend error state reset — retrying this segment once",
+                         task_.description.c_str(), ggml_status_to_string(status));
+                copy_data_to_backend_tensor(graph);
+                status = attempt_compute();
+                if (status == GGML_STATUS_SUCCESS && sd_backend_metal_has_error(session_.backend_)) {
+                    // The retry's own buffers faulted too (latched
+                    // again during its synchronize): its outputs
+                    // are untrustworthy — fail the segment rather
+                    // than consume them.
+                    status = GGML_STATUS_FAILED;
+                }
+            } else if (status == GGML_STATUS_SUCCESS) {
+                // Latched but not clearable: do not trust the
+                // outputs of a compute whose backend faulted.
+                status = GGML_STATUS_FAILED;
+            }
+        }
         if (status != GGML_STATUS_SUCCESS) {
             last_compute_status_ = status;
             LOG_ERROR("%s compute failed: %s", task_.description.c_str(), ggml_status_to_string(status));

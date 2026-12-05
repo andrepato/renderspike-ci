@@ -638,6 +638,28 @@ void sd_backend_clear_buffer_cache(ggml_backend_t backend) {
     }
 }
 
+bool sd_backend_metal_has_error(ggml_backend_t backend) {
+    auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    if (dev == nullptr) {
+        return false;
+    }
+    auto reg          = ggml_backend_dev_backend_reg(dev);
+    using HasErrorFn  = bool (*)(ggml_backend_t);
+    auto fn           = reinterpret_cast<HasErrorFn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_has_error"));
+    return fn != nullptr && fn(backend);
+}
+
+bool sd_backend_metal_reset_error(ggml_backend_t backend) {
+    auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    if (dev == nullptr) {
+        return false;
+    }
+    auto reg          = ggml_backend_dev_backend_reg(dev);
+    using ResetErrorFn = bool (*)(ggml_backend_t);
+    auto fn           = reinterpret_cast<ResetErrorFn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_reset_error"));
+    return fn != nullptr && fn(backend);
+}
+
 const char* sd_get_system_info() {
     static std::string cache_info = []() -> std::string {
         ggml_backend_load_all_once();

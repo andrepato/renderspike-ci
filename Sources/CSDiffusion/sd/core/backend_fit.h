@@ -40,7 +40,8 @@ namespace sd::backend_fit {
                                          ggml_status status,
                                          int latent_tile_size_w,
                                          int latent_tile_size_h,
-                                         int scale_factor);
+                                         int scale_factor,
+                                         bool gpu_fault_recovered = false);
 
 }  // namespace sd::backend_fit
 
