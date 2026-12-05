@@ -106,6 +106,42 @@ enum SegmentPlanner {
         return (start, end)
     }
 
+    /// The scheduling decision after any segment-engine event
+    /// (a chunk landed, a chunk task completed, a watchdog
+    /// sweep): which segments need a chunk task launched, and
+    /// whether the file is ready to assemble. Pure, so the
+    /// exact decision the Downloader ships is host-testable.
+    ///
+    /// `liveSegments` must be the set of segments with a task
+    /// CURRENTLY registered — the caller is responsible for
+    /// calling this with an accurate set. Build 3's wedge was
+    /// exactly an inaccurate call: the append path ran its
+    /// scheduling pass while the just-finished task was still
+    /// registered (so its segment looked "live" and its next
+    /// chunk was skipped), and the completion callback that
+    /// removed the registration ran no pass at all — in the
+    /// endgame (one incomplete segment, its chunk the last in
+    /// flight) the segment's final chunk was never requested
+    /// and the file sat at 99% forever. Build 4 runs this pass
+    /// again from the completion callback, after the
+    /// registration is gone.
+    struct SegmentActions: Equatable, Sendable {
+        /// Indices of segments that need a chunk task launched.
+        var launchSegments: [Int] = []
+        /// Every segment landed and no chunk task is live:
+        /// assemble + verify now.
+        var assemble: Bool = false
+    }
+
+    static func actions(state: SegmentedFileState, liveSegments: Set<Int>) -> SegmentActions {
+        var result = SegmentActions()
+        for seg in state.segments where !seg.complete && !liveSegments.contains(seg.index) {
+            if nextChunk(for: seg) != nil { result.launchSegments.append(seg.index) }
+        }
+        result.assemble = state.isComplete && liveSegments.isEmpty
+        return result
+    }
+
     /// Reconcile a persisted state with the part files actually
     /// on disk (a crash can leave a part file shorter than the
     /// persisted offset — never longer in practice, but clamp

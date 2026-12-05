@@ -303,11 +303,11 @@ private struct FileRow: View {
                 } else {
                     ProgressView()
                 }
-                Text("Copying from Files — \(ModelCatalog.humanBytes(live.bytesWritten)) of \(ModelCatalog.humanBytes(live.totalBytes))")
+                Text("Copying from Files — \(ModelCatalog.humanBytesPrecise(live.bytesWritten)) of \(ModelCatalog.humanBytesPrecise(live.totalBytes))")
                     .font(.caption).foregroundStyle(.secondary)
             case .verifying:
                 ProgressView(value: live.verifyFraction)
-                Text("Checking integrity — \(ModelCatalog.humanBytes(live.verifiedBytes)) of \(ModelCatalog.humanBytes(live.totalBytes)) · \(Int(live.verifyElapsed))s")
+                Text("Checking integrity — \(ModelCatalog.humanBytesPrecise(live.verifiedBytes)) of \(ModelCatalog.humanBytesPrecise(live.totalBytes)) · \(Int(live.verifyElapsed))s")
                     .font(.caption).foregroundStyle(.secondary)
             case .failed(let message):
                 Text(message).font(.caption).foregroundStyle(.red)
@@ -324,7 +324,7 @@ private struct FileRow: View {
             case .queued:
                 Text("Queued").font(.caption).foregroundStyle(.secondary)
             case .paused:
-                Text("Paused — \(ModelCatalog.humanBytes(live.bytesWritten)) downloaded. Retry resumes where it stopped.")
+                Text("Paused — \(ModelCatalog.humanBytesPrecise(live.bytesWritten)) downloaded. Retry resumes where it stopped.")
                     .font(.caption).foregroundStyle(.secondary)
             case .complete:
                 EmptyView()
@@ -343,19 +343,25 @@ private struct FileRow: View {
             HStack {
                 Text(spec.size > 0 ? ModelCatalog.humanBytes(spec.size) : "Size unknown")
                     .font(.caption).foregroundStyle(.secondary)
-                if spec.url == nil {
+                // Import stays an alternative for checkpoints
+                // even when the entry is downloadable (Build 5:
+                // LUSTIFY gained a download; André's own copy
+                // from Files must remain a first-class path).
+                if spec.url == nil || spec.role == "checkpoint" {
                     Button("Import from Files") { onImport() }.font(.caption)
                 }
             }
         }
     }
 
-    /// "3.2 GB of 7.1 GB · 45% · 8.4 MB/s · ~8 min left · via
+    /// "3.205 GB of 7.105 GB · 45% · 8.40 MB/s · ~8 min left · via
     /// hf-mirror.com · 120s elapsed" — speed, ETA and source only
-    /// appear once they are actually measured.
+    /// appear once they are actually measured. Byte counters use
+    /// humanBytesPrecise (Build 4): one extra decimal so the
+    /// downloaded amount visibly ticks as bytes land.
     private func downloadDetail(_ live: Downloader.State) -> String {
         var parts = [
-            "\(ModelCatalog.humanBytes(live.bytesWritten)) of \(ModelCatalog.humanBytes(live.totalBytes))",
+            "\(ModelCatalog.humanBytesPrecise(live.bytesWritten)) of \(ModelCatalog.humanBytesPrecise(live.totalBytes))",
             "\(Int(live.fraction * 100))%",
         ]
         if live.bytesPerSecond > 0 {

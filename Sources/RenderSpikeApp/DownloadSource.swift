@@ -96,8 +96,11 @@ struct SourceRaceResult: Sendable, Equatable {
     var perSource: [DownloadSource: Double]
 
     static func formatSpeed(_ bytesPerSecond: Double) -> String {
+        // Two decimals since Build 4 — the same extra-decimal
+        // treatment as the byte counters (humanBytesPrecise), so
+        // the speed readout ticks with the same finer grain.
         bytesPerSecond > 0
-            ? String(format: "%.1f MB/s", bytesPerSecond / 1_000_000)
+            ? String(format: "%.2f MB/s", bytesPerSecond / 1_000_000)
             : "—"
     }
 }

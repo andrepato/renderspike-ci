@@ -20,8 +20,55 @@ struct ModelFileSpec: Codable, Sendable, Equatable {
     var sha256: String?
     /// "checkpoint" | "vae" | "textEncoder" | "lora"
     var role: String
+    /// The tensor-layout family this file's safetensors header
+    /// must match (Build 5), or nil when no signature is pinned
+    /// (structural offset validation still applies).
+    var family: ModelFamily? = nil
 
     var url: URL? { urlString.flatMap(URL.init(string:)) }
+}
+
+/// The tensor-layout family a catalogue safetensors file must
+/// have. Header-only validation (Builds 1–4) could not tell a
+/// truncated file or a wrong-architecture file from a good one:
+/// both parse as JSON and only fail inside the engine at
+/// generation time (André's 2026-12-05 LUSTIFY import showed
+/// Ready, then sd.cpp refused its tensors).
+enum ModelFamily: String, Codable, Sendable {
+    case sdxlCheckpoint
+
+    /// What the family signature looks for, in user terms.
+    var expectation: String {
+        switch self {
+        case .sdxlCheckpoint: return "an SDXL checkpoint (model.diffusion_model.* UNet tensors)"
+        }
+    }
+}
+
+/// Outcome of a full structural validation of a safetensors
+/// file (Build 5): header parse + every tensor's data_offsets
+/// checked against the real file size + (when the catalogue
+/// pins a family) the tensor-key signature. A file that fails
+/// must never present as Ready — these are exactly the defects
+/// that otherwise surface only inside the engine at generation
+/// time ("data offsets out of bounds for tensor ...").
+enum SafetensorsValidation: Equatable, Sendable {
+    case ok(tensorCount: Int)
+    /// Not a readable safetensors file at all (implausible
+    /// length prefix, truncated header, invalid JSON, GGUF...).
+    case notSafetensors(String)
+    /// A tensor's offsets are missing or not a sane range.
+    case malformedOffsets(String)
+    /// The header promises more data than the file holds:
+    /// expectedBytes is the size the header implies
+    /// (8 + header + largest tensor end), actualBytes the
+    /// real file size.
+    case incomplete(expectedBytes: Int64, actualBytes: Int64)
+    /// The tensor keys are a different architecture's;
+    /// `found` describes the layout actually present.
+    case wrongFamily(found: String)
+
+    var isOK: Bool { if case .ok = self { return true }; return false }
 }
 
 struct ModelEntry: Identifiable, Sendable {
@@ -43,14 +90,15 @@ enum ModelCatalog {
         id: "lustify-apex-v8",
         name: "LUSTIFY Apex V8 (SDXL)",
         kind: .checkpoint,
-        blurb: "SDXL checkpoint, single file. Files import only: the publisher distributes this file through a gated page, and no independently verified mirror exists, so the app does not download it. Import validation checks the file header.",
+        blurb: "SDXL checkpoint, single file. The publisher's page needs a sign-in and defaults to the incompatible V10 (Krea 2) file, so the app downloads a byte-identical copy from a Hugging Face mirror — size and SHA-256 are pinned below and verified after download (mirror LFS hash == the publisher's Civitai hash for APEX V8; the file's own header confirms the SDXL layout and the exact byte count). Files import stays available and passes the same full validation.",
         files: [
             ModelFileSpec(
                 fileName: "lustifyNSFWCheckpoint_apexV8.safetensors",
-                urlString: nil,
-                size: -1,
-                sha256: nil,
-                role: "checkpoint"),
+                urlString: "https://huggingface.co/magic1988/lustify-apex-checkpoint/resolve/main/lustifyNSFWCheckpoint_apexV8.safetensors",
+                size: 6_938_044_450,
+                sha256: "6d2828e22e259d25cc5b965e47a8c53647a7e6edd3406560d2559d1128171bdb",
+                role: "checkpoint",
+                family: .sdxlCheckpoint),
         ])
 
     static let juggernaut = ModelEntry(
@@ -64,7 +112,8 @@ enum ModelCatalog {
                 urlString: "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9/resolve/main/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors",
                 size: 7_105_348_188,
                 sha256: "c9e3e68f89b8e38689e1097d4be4573cf308de4e3fd044c64ca697bdb4aa8bca",
-                role: "checkpoint"),
+                role: "checkpoint",
+                family: .sdxlCheckpoint),
         ])
 
     static let loraSlot = ModelEntry(
@@ -237,6 +286,24 @@ enum ModelCatalog {
         return f.string(fromByteCount: bytes)
     }
 
+    /// The Models-row live-counter format (Build 4, André's
+    /// request): one decimal MORE than humanBytes at GB scale,
+    /// so the downloaded amount visibly ticks over as bytes land
+    /// instead of sitting on the same rounded figure for minutes
+    /// at a time — at 2.8 MB/s a 0.01 GB step takes ~4 s to flip,
+    /// a 0.001 GB step well under a second. (The coarse format
+    /// also hid the Build 3 wedge completely: 1,409,362,688 of
+    /// 1,409,400,960 bytes read as "1.41 GB of 1.41 GB".) Below
+    /// 1 GB the standard formatter already resolves finely
+    /// enough (MB with a decimal), so it is used unchanged.
+    /// Decimal GB, matching ByteCountFormatter's .file style.
+    static func humanBytesPrecise(_ bytes: Int64) -> String {
+        if bytes < 0 { return "unknown size" }
+        let gb = Double(bytes) / 1_000_000_000
+        if gb >= 1 { return String(format: "%.3f GB", gb) }
+        return humanBytes(bytes)
+    }
+
     // MARK: - File inspection + streamed copying (pure — host-tested)
 
     /// Header validation: safetensors files start with an 8-byte
@@ -260,6 +327,113 @@ enum ModelCatalog {
             return "safetensors header is not valid JSON"
         }
         return nil
+    }
+
+    // MARK: - Full safetensors validation (Build 5, host-tested)
+
+    /// The pure verdict over a parsed header: every tensor's
+    /// data_offsets must form a sane range inside the file's
+    /// data region (the bytes after the 8-byte length prefix +
+    /// header), and — when the catalogue pins a family — the
+    /// tensor-key set must carry that family's signature.
+    /// Structural soundness is judged before family, so a file
+    /// that is BOTH wrong and truncated reports the truncation
+    /// (its offsets are the first thing the engine trips on).
+    static func safetensorsVerdict(header: [String: Any], headerLength: Int64,
+                                   fileSize: Int64, family: ModelFamily?) -> SafetensorsValidation {
+        var tensorCount = 0
+        var maxEnd: Int64 = 0
+        for (key, value) in header where key != "__metadata__" {
+            guard let tensor = value as? [String: Any],
+                  let offsets = tensor["data_offsets"] as? [Any], offsets.count == 2,
+                  let begin = (offsets[0] as? NSNumber)?.int64Value,
+                  let end = (offsets[1] as? NSNumber)?.int64Value else {
+                return .malformedOffsets("tensor '\(key)' has no valid data_offsets")
+            }
+            guard begin >= 0, end >= begin else {
+                return .malformedOffsets("tensor '\(key)' has an invalid range [\(begin), \(end))")
+            }
+            tensorCount += 1
+            if end > maxEnd { maxEnd = end }
+        }
+        let dataRegion = fileSize - 8 - headerLength
+        if dataRegion < 0 || maxEnd > dataRegion {
+            return .incomplete(expectedBytes: 8 + headerLength + maxEnd, actualBytes: fileSize)
+        }
+        if let family {
+            switch family {
+            case .sdxlCheckpoint:
+                let keys = header.keys
+                if !keys.contains(where: { $0.hasPrefix("model.diffusion_model.") }) {
+                    // Name what WAS found. André's bad import was
+                    // a DiT-layout file (the Krea 2 generation of
+                    // the same model line): keys like
+                    // blocks.4.attn.wq.weight — a different
+                    // architecture the SDXL engine cannot load.
+                    if keys.contains(where: { $0.hasPrefix("blocks.") }) {
+                        return .wrongFamily(found: "DiT-style tensor keys (blocks.*.attn.*) — the layout of a different architecture (e.g. Krea 2), not SDXL")
+                    }
+                    return .wrongFamily(found: "no SDXL UNet tensors (model.diffusion_model.*) among its \(tensorCount) tensors")
+                }
+            }
+        }
+        return .ok(tensorCount: tensorCount)
+    }
+
+    /// Validate a safetensors file on disk: read ONLY the length
+    /// prefix + header (never the whole file), take the real
+    /// size from the filesystem, and judge the parsed header.
+    static func validateSafetensors(at url: URL, family: ModelFamily?) -> SafetensorsValidation {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        guard let fileSize = (attrs?[.size] as? NSNumber)?.int64Value else {
+            return .notSafetensors("file cannot be opened")
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return .notSafetensors("file cannot be opened")
+        }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 8), head.count == 8 else {
+            return .notSafetensors("file is too small")
+        }
+        let bytes = [UInt8](head)
+        if bytes[0] == 0x47, bytes[1] == 0x47, bytes[2] == 0x55, bytes[3] == 0x46 {
+            return .notSafetensors("file is GGUF, not safetensors")
+        }
+        var headerLen: UInt64 = 0
+        for i in 0..<8 { headerLen |= UInt64(bytes[i]) << (8 * i) }
+        guard headerLen > 0, headerLen < 512 * 1024 * 1024 else {
+            return .notSafetensors("safetensors header length is implausible")
+        }
+        guard let jsonData = try? handle.read(upToCount: Int(headerLen)), jsonData.count == Int(headerLen) else {
+            return .notSafetensors("safetensors header is truncated")
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: jsonData),
+              let header = object as? [String: Any] else {
+            return .notSafetensors("safetensors header is not valid JSON")
+        }
+        return safetensorsVerdict(header: header, headerLength: Int64(headerLen),
+                                  fileSize: fileSize, family: family)
+    }
+
+    /// Plain-language verdict for the verify-failure surfaces:
+    /// what is wrong, in numbers where numbers exist, and what
+    /// to do about it. (The copy in the app is removed by the
+    /// caller; a Files original is never touched.)
+    static func validationMessage(_ verdict: SafetensorsValidation, spec: ModelFileSpec) -> String {
+        let entryName = entry(containingFile: spec.fileName)?.name ?? spec.fileName
+        switch verdict {
+        case .ok:
+            return "\(spec.fileName) passed validation."
+        case .notSafetensors(let problem):
+            return "\(spec.fileName) is not a valid model file (\(problem)). The copy in the app was removed — download it again or import a complete copy."
+        case .malformedOffsets(let problem):
+            return "\(spec.fileName) has a damaged header (\(problem)). The copy in the app was removed — download it again or import a complete copy."
+        case .incomplete(let expected, let actual):
+            return "\(spec.fileName) is incomplete — its header expects \(humanBytesPrecise(expected)) but the file has \(humanBytesPrecise(actual)). The copy in the app was removed — download it again; only that file needs to come down."
+        case .wrongFamily(let found):
+            let needs = spec.family.map { " This entry needs \($0.expectation)." } ?? ""
+            return "\(spec.fileName) is the wrong model file for \(entryName): it contains \(found).\(needs) The copy in the app was removed — use Download to fetch the correct file, or import the correct one."
+        }
     }
 
     /// Copy a file in 1 MiB chunks — constant memory regardless of

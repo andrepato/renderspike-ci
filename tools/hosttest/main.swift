@@ -7,6 +7,13 @@ import Foundation
 // fastest-source race decisions, and (Build 3) the segment
 // split maths, assembly byte-identity, the 200-fallback signal,
 // handover offset persistence, and the honest probe meter.
+// Build 4 adds: the scheduling decision (SegmentPlanner
+// .actions), the endgame-wedge event-sequence simulation, and
+// the extra-decimal counter formats. Build 5 adds: the
+// downloadable LUSTIFY catalogue pins (size + SHA-256 from the
+// publisher's metadata) and the full safetensors validation
+// (tensor offsets vs the real file size + family key
+// signature) over synthetic headers.
 // Run with:
 //   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
 // Exits non-zero on the first failed expectation.
@@ -58,8 +65,16 @@ expect(wanTotal > 8_000_000_000 && wanTotal < 10_000_000_000,
        "Wan set total is ~8.9 GB (got \(wanTotal))")
 
 let lustify = ModelCatalog.entry(id: "lustify-apex-v8")
-expect(lustify?.files.first?.urlString == nil,
-       "LUSTIFY is Files-import only (no verified mirror)")
+expect(lustify?.files.first?.urlString != nil,
+       "LUSTIFY is downloadable since Build 5 (hash-pinned mirror)")
+expect(lustify?.files.first?.size == 6_938_044_450,
+       "LUSTIFY size pinned to the Apex V8 byte count (Civitai sizeKB == HF LFS size)")
+expect(lustify?.files.first?.sha256 == "6d2828e22e259d25cc5b965e47a8c53647a7e6edd3406560d2559d1128171bdb",
+       "LUSTIFY SHA-256 pinned to the publisher's Apex V8 hash (Civitai metadata == mirror LFS hash)")
+expect(lustify?.files.first?.family == .sdxlCheckpoint,
+       "LUSTIFY expects the SDXL key signature")
+expect(lustify?.files.first?.fileName == "lustifyNSFWCheckpoint_apexV8.safetensors",
+       "LUSTIFY internal file name unchanged (downloaded and imported copies share it)")
 
 expect(ModelCatalog.file(named: "Wan2.2-TI2V-5B-Q5_K_M.gguf") != nil,
        "file lookup by publisher file name works")
@@ -188,7 +203,7 @@ expect(SourceRacer.canUseResume(resumeSourceRaw: "hfMirror", current: .hfMirror)
 expect(!SourceRacer.canUseResume(resumeSourceRaw: "huggingFace", current: .hfMirror),
        "resume: HF blob does NOT resume on the mirror")
 
-expect(SourceRaceResult.formatSpeed(8_400_000) == "8.4 MB/s", "speed formats as MB/s")
+expect(SourceRaceResult.formatSpeed(8_400_000) == "8.40 MB/s", "speed formats as MB/s (two decimals since Build 4)")
 expect(SourceRaceResult.formatSpeed(-1) == "—", "unmeasured speed formats as —")
 expect(DownloadSourcePreference.auto.forcedSource == nil, "Auto preference forces nothing")
 expect(DownloadSourcePreference.hfMirror.forcedSource == .hfMirror, "Mirror preference pins the mirror")
@@ -409,6 +424,298 @@ expect(ProbeMeter.shouldStop(samples: [probeSample(0, 0), probeSample(10, 29)],
        "probe: the hard timeout stops a stalled probe")
 expect(!ProbeMeter.shouldStop(samples: steady, now: Date(timeIntervalSince1970: 3)),
        "probe: does not stop mid-measurement")
+
+// MARK: - Build 4: the VAE endgame wedge (André's 2026-12-05 report)
+//
+// Build 3 on the iPad: wan2.2_vae.safetensors sat at
+// "1.41 GB of 1.41 GB · 99% · ~0s left" forever. Root cause,
+// proven from Downloader.swift: a chunk's bytes are appended
+// in didFinishDownloadingTo, whose scheduling pass ran while
+// the finished task was STILL registered as live — so the
+// finisher's segment was skipped — and didCompleteWithError
+// (which removes the registration) ran no scheduling pass on
+// success. A segment's next chunk was therefore launched only
+// by a DIFFERENT segment's append, an error, or a handover.
+// In the endgame (one incomplete segment, its chunk the last
+// in flight) nothing ever launched the final chunk.
+
+let vaePlan = SegmentPlanner.plan(fileName: "wan2.2_vae.safetensors",
+                                  totalBytes: 1_409_400_960, source: .huggingFace)
+expect(vaePlan.segments.count == 3, "VAE plan: exactly 3 segments")
+expect(vaePlan.segments.allSatisfy { $0.length == 469_800_320 },
+       "VAE plan: each segment is 469,800,320 bytes (28 full chunks + a tail)")
+var vaeTailSeg = vaePlan.segments[2]
+vaeTailSeg.received = vaeTailSeg.length - 38_272
+let vaeTailChunk = SegmentPlanner.nextChunk(for: vaeTailSeg)
+expect(vaeTailChunk != nil && vaeTailChunk!.start == vaeTailSeg.end - 38_271
+       && vaeTailChunk!.end == vaeTailSeg.end,
+       "VAE plan: the end-clamped tail chunk is the last 38,272 bytes of the segment")
+expect(Int((1 - 38_272.0 / 1_409_400_960.0) * 100) == 99,
+       "VAE wedge arithmetic: missing one tail chunk displays as exactly 99%")
+
+// MARK: - Build 4: the scheduling decision (SegmentPlanner.actions)
+
+let freshActs = SegmentPlanner.actions(state: vaePlan, liveSegments: [])
+expect(freshActs.launchSegments == [0, 1, 2] && !freshActs.assemble,
+       "actions: a fresh plan launches every segment, no assembly")
+let allLiveActs = SegmentPlanner.actions(state: vaePlan, liveSegments: [0, 1, 2])
+expect(allLiveActs.launchSegments.isEmpty && !allLiveActs.assemble,
+       "actions: segments with a live task are never double-launched")
+var endgameState = vaePlan
+endgameState.segments[0].received = endgameState.segments[0].length
+endgameState.segments[0].complete = true
+endgameState.segments[1].received = endgameState.segments[1].length
+endgameState.segments[1].complete = true
+endgameState.segments[2].received = endgameState.segments[2].length - 38_272
+let wedgedActs = SegmentPlanner.actions(state: endgameState, liveSegments: [])
+expect(wedgedActs.launchSegments == [2] && !wedgedActs.assemble,
+       "actions: the wedged endgame state relaunches exactly the missing tail chunk (watchdog sweep decision)")
+var completeState = endgameState
+completeState.segments[2].received = completeState.segments[2].length
+completeState.segments[2].complete = true
+expect(SegmentPlanner.actions(state: completeState, liveSegments: []).assemble,
+       "actions: fully landed + no live tasks -> assemble")
+expect(!SegmentPlanner.actions(state: completeState, liveSegments: [2]).assemble,
+       "actions: fully landed but a task still registered -> no assembly yet")
+
+// MARK: - Build 4: event-sequence simulation of the choreography
+//
+// Drives the REAL planner (plan/nextChunk/actions) and the REAL
+// assembler through the exact callback sequence the Downloader
+// performs, in two policies:
+// - legacy (Build 3): the append-time scheduling pass runs
+//   with the finisher still registered; didComplete runs none.
+// - fixed (Build 4): didComplete runs a second pass after the
+//   registration is removed.
+// Segment shape mirrors the VAE: two tiny segments plus one of
+// (one full chunk + a 38,272-byte tail).
+
+let simTail: Int64 = 38_272
+let simSeg2Length = SegmentPlanner.chunkBytes + simTail
+let simTotal = Int64(200) + simSeg2Length
+var simPayload = Data()
+let simBlock = Data((0..<251).map { UInt8($0) })
+while simPayload.count < Int(simTotal) { simPayload.append(simBlock) }
+simPayload = simPayload.subdata(in: 0..<Int(simTotal))
+let simPlan = SegmentedFileState(
+    fileName: "sim.bin", totalBytes: simTotal, sourceRaw: "huggingFace",
+    segments: [
+        SegmentPlan(index: 0, start: 0, end: 99),
+        SegmentPlan(index: 1, start: 100, end: 199),
+        SegmentPlan(index: 2, start: 200, end: simTotal - 1),
+    ])
+
+func simulateSegments(fixed: Bool, prefer: [Int])
+    -> (state: SegmentedFileState, assembled: Bool, parts: [Int: Data]) {
+    var state = simPlan
+    var live = Set<Int>()
+    var inFlight: [Int: (start: Int64, end: Int64)] = [:]
+    var parts: [Int: Data] = [:]
+    var assembled = false
+    func schedulePass() {
+        let acts = SegmentPlanner.actions(state: state, liveSegments: live)
+        if acts.assemble { assembled = true; return }
+        for idx in acts.launchSegments {
+            guard let seg = state.segments.first(where: { $0.index == idx }),
+                  let chunk = SegmentPlanner.nextChunk(for: seg) else { continue }
+            inFlight[idx] = chunk
+            live.insert(idx)
+        }
+    }
+    schedulePass() // startSegmented -> launchSegmentChunks
+    var steps = 0
+    while !assembled, steps < 1000 {
+        steps += 1
+        let next = prefer.first(where: { inFlight[$0] != nil }) ?? inFlight.keys.sorted().first
+        guard let segIdx = next, let chunk = inFlight[segIdx] else { break } // nothing in flight: wedged
+        inFlight.removeValue(forKey: segIdx)
+        // didFinishDownloadingTo -> segmentAppend: the chunk's
+        // bytes land in the part file, the offset advances.
+        let slice = simPayload.subdata(in: Int(chunk.start)..<(Int(chunk.end) + 1))
+        parts[segIdx, default: Data()].append(slice)
+        if let i = state.segments.firstIndex(where: { $0.index == segIdx }) {
+            state.segments[i].received += Int64(slice.count)
+            state.segments[i].complete = state.segments[i].received >= state.segments[i].length
+        }
+        // segmentAppend: assemble when complete, else schedule —
+        // with the finisher STILL registered in `live`.
+        if state.isComplete { assembled = true; break }
+        schedulePass()
+        // didCompleteWithError: the registration is removed here.
+        live.remove(segIdx)
+        // Build 4 schedules again from here; Build 3 did not.
+        if fixed { schedulePass() }
+    }
+    return (state, assembled, parts)
+}
+
+let simRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("rs-sim-test-\(UUID().uuidString)")
+try? FileManager.default.createDirectory(at: simRoot, withIntermediateDirectories: true)
+let simPartOf = { (i: Int) in simRoot.appendingPathComponent("seg-\(i).part") }
+func writeSimParts(_ parts: [Int: Data]) {
+    for i in 0..<3 { try? parts[i]?.write(to: simPartOf(i)) }
+}
+
+// Legacy policy, segments finishing in order 0, 1, 2: the exact
+// VAE wedge — the last segment is left alone, its tail chunk is
+// never scheduled, no task remains in flight.
+let legacy = simulateSegments(fixed: false, prefer: [0, 1, 2])
+expect(!legacy.assembled, "wedge repro (legacy): the transfer never reaches assembly")
+expect(!legacy.state.isComplete && legacy.state.totalReceived == simTotal - simTail,
+       "wedge repro (legacy): exactly one 38,272-byte tail chunk is missing")
+writeSimParts(legacy.parts)
+do {
+    _ = try SegmentAssembler.assemble(state: legacy.state, partURL: simPartOf,
+                                      into: simRoot.appendingPathComponent("legacy.bin"))
+    expect(false, "wedge repro (legacy): assembly of the wedged parts throws")
+} catch let failure as SegmentAssembler.AssemblyFailure {
+    expect(failure == .shortPart(segment: 2, expected: simSeg2Length, actual: simSeg2Length - simTail),
+           "wedge repro (legacy): the on-disk end state is segment 2 short by exactly the tail chunk")
+} catch {
+    expect(false, "wedge repro (legacy): assembly of the wedged parts throws .shortPart")
+}
+
+// Fixed policy, same finish order: the didComplete pass
+// launches the tail chunk and the file assembles byte-identical.
+let fixedInOrder = simulateSegments(fixed: true, prefer: [0, 1, 2])
+expect(fixedInOrder.assembled && fixedInOrder.state.isComplete,
+       "fix: the endgame completes under the Build 4 choreography")
+writeSimParts(fixedInOrder.parts)
+let fixedAssembledURL = simRoot.appendingPathComponent("fixed.bin")
+let fixedCount = try? SegmentAssembler.assemble(state: fixedInOrder.state, partURL: simPartOf,
+                                                into: fixedAssembledURL)
+expect(fixedCount == simTotal && (try? Data(contentsOf: fixedAssembledURL)) == simPayload,
+       "fix: the assembled file is byte-identical to the payload")
+
+// Fixed policy, out-of-order finishes (last segment's chunks
+// land first): also completes byte-identical.
+let fixedOutOfOrder = simulateSegments(fixed: true, prefer: [2, 1, 0])
+expect(fixedOutOfOrder.assembled && fixedOutOfOrder.state.isComplete,
+       "fix: out-of-order segment finishes also complete")
+writeSimParts(fixedOutOfOrder.parts)
+let oooAssembledURL = simRoot.appendingPathComponent("fixed-ooo.bin")
+let oooCount = try? SegmentAssembler.assemble(state: fixedOutOfOrder.state, partURL: simPartOf,
+                                             into: oooAssembledURL)
+expect(oooCount == simTotal && (try? Data(contentsOf: oooAssembledURL)) == simPayload,
+       "fix: the out-of-order assembly is byte-identical")
+try? FileManager.default.removeItem(at: simRoot)
+
+// MARK: - Build 4: the extra-decimal counters (André's request)
+
+expect(ModelCatalog.humanBytesPrecise(1_409_400_960) == "1.409 GB",
+       "precise counter: the VAE total shows three decimals")
+expect(ModelCatalog.humanBytesPrecise(3_810_603_360) == "3.811 GB",
+       "precise counter: the Wan GGUF total shows three decimals")
+expect(ModelCatalog.humanBytesPrecise(1_000_000_000) == "1.000 GB",
+       "precise counter: exactly 1 GB keeps its trailing zeros")
+expect(ModelCatalog.humanBytesPrecise(500_000_000) == ModelCatalog.humanBytes(500_000_000),
+       "precise counter: below 1 GB it matches the standard formatter")
+expect(ModelCatalog.humanBytesPrecise(-1) == "unknown size",
+       "precise counter: unknown size is unchanged")
+expect(SourceRaceResult.formatSpeed(2_800_000) == "2.80 MB/s",
+       "speed: two decimals (André's 2.8 MB/s VAE readout, finer grain)")
+
+// MARK: - Build 5: full safetensors validation
+//
+// Header-only checks (Builds 1–4) let André's bad LUSTIFY
+// import show Ready: its header was valid JSON, but the file
+// was a DiT-layout model whose tensors the SDXL engine could
+// not read ("data offsets out of bounds for tensor
+// 'blocks.4.attn.wq.weight'"). The validator now parses the
+// whole tensor table: offsets must lie inside the real file,
+// and a pinned family's key signature must be present.
+
+func makeSafetensors(_ name: String, header: [String: Any], payloadBytes: Int) -> (url: URL, headerLen: Int64) {
+    let json = try! JSONSerialization.data(withJSONObject: header)
+    var data = Data()
+    let len = UInt64(json.count)
+    for i in 0..<8 { data.append(UInt8((len >> (8 * i)) & 0xff)) }
+    data.append(json)
+    data.append(Data(repeating: 0xAB, count: payloadBytes))
+    return (writeTemp(name, data), Int64(json.count))
+}
+
+let sdxlHeader: [String: Any] = [
+    "__metadata__": ["format": "pt"],
+    "model.diffusion_model.input_blocks.0.0.weight": ["dtype": "F16", "shape": [4], "data_offsets": [0, 8]],
+    "conditioner.embedders.0.model.logit_scale": ["dtype": "F32", "shape": [1], "data_offsets": [8, 12]],
+]
+let (validURL, validHeaderLen) = makeSafetensors("valid-sdxl.safetensors", header: sdxlHeader, payloadBytes: 12)
+expect(ModelCatalog.validateSafetensors(at: validURL, family: .sdxlCheckpoint) == .ok(tensorCount: 2),
+       "validation: a sound SDXL-layout file passes with its tensor count")
+expect(ModelCatalog.validateSafetensors(at: validURL, family: nil) == .ok(tensorCount: 2),
+       "validation: the same file passes structural-only validation (no family pinned)")
+
+let (shortURL, shortHeaderLen) = makeSafetensors("truncated.safetensors", header: sdxlHeader, payloadBytes: 8)
+let shortVerdict = ModelCatalog.validateSafetensors(at: shortURL, family: .sdxlCheckpoint)
+expect(shortVerdict == .incomplete(expectedBytes: 8 + shortHeaderLen + 12,
+                                   actualBytes: 8 + shortHeaderLen + 8),
+       "validation: tensor offsets beyond EOF -> .incomplete with the header-implied and real sizes")
+if case .incomplete(let expected, let actual) = shortVerdict {
+    let msg = ModelCatalog.validationMessage(shortVerdict, spec: ModelCatalog.lustify.files[0])
+    expect(msg.contains("incomplete") && msg.contains(ModelCatalog.humanBytesPrecise(expected))
+           && msg.contains(ModelCatalog.humanBytesPrecise(actual)),
+           "validation: the incomplete verdict's message names both sizes")
+} else {
+    expect(false, "validation: the incomplete verdict's message names both sizes")
+}
+
+let ditHeader: [String: Any] = [
+    "blocks.4.attn.wq.weight": ["dtype": "BF16", "shape": [4], "data_offsets": [0, 8]],
+    "blocks.4.attn.wk.weight": ["dtype": "BF16", "shape": [4], "data_offsets": [8, 16]],
+]
+let (ditURL, _) = makeSafetensors("wrong-family.safetensors", header: ditHeader, payloadBytes: 16)
+let ditVerdict = ModelCatalog.validateSafetensors(at: ditURL, family: .sdxlCheckpoint)
+if case .wrongFamily(let found) = ditVerdict {
+    expect(found.contains("DiT"), "validation: DiT keys against an SDXL entry -> .wrongFamily naming the DiT layout")
+    let msg = ModelCatalog.validationMessage(ditVerdict, spec: ModelCatalog.lustify.files[0])
+    expect(msg.contains("wrong model file") && msg.contains("Apex V8"),
+           "validation: the wrong-family message names the entry it fails")
+} else {
+    expect(false, "validation: DiT keys against an SDXL entry -> .wrongFamily naming the DiT layout")
+    expect(false, "validation: the wrong-family message names the entry it fails")
+}
+expect(ModelCatalog.validateSafetensors(at: ditURL, family: nil) == .ok(tensorCount: 2),
+       "validation: the DiT file is structurally sound — only the family check rejects it")
+
+// André's exact failure shape: a DiT tensor whose offsets run
+// past EOF. Structural soundness is judged first, so the
+// verdict is the truncation (what the engine tripped on).
+let andreHeader: [String: Any] = [
+    "blocks.4.attn.wq.weight": ["dtype": "BF16", "shape": [4096, 4096], "data_offsets": [0, 33_554_432]],
+]
+let (andreURL, andreHeaderLen) = makeSafetensors("andre-shape.safetensors", header: andreHeader, payloadBytes: 1024)
+expect(ModelCatalog.validateSafetensors(at: andreURL, family: .sdxlCheckpoint)
+       == .incomplete(expectedBytes: 8 + andreHeaderLen + 33_554_432,
+                      actualBytes: 8 + andreHeaderLen + 1024),
+       "validation: 'blocks.4.attn.wq.weight' offsets out of bounds -> .incomplete (André's 2026-12-05 error)")
+
+let malformedHeader: [String: Any] = [
+    "model.diffusion_model.x": ["dtype": "F16", "shape": [4], "data_offsets": [12, 8]],
+]
+let (malformedURL, _) = makeSafetensors("malformed.safetensors", header: malformedHeader, payloadBytes: 16)
+if case .malformedOffsets = ModelCatalog.validateSafetensors(at: malformedURL, family: .sdxlCheckpoint) {
+    expect(true, "validation: end < begin -> .malformedOffsets")
+} else {
+    expect(false, "validation: end < begin -> .malformedOffsets")
+}
+
+expect(ModelCatalog.validateSafetensors(at: badLenURL, family: .sdxlCheckpoint).isOK == false,
+       "validation: an implausible header length is rejected")
+if case .notSafetensors = ModelCatalog.validateSafetensors(at: badLenURL, family: .sdxlCheckpoint) {
+    expect(true, "validation: corrupt header length -> .notSafetensors")
+} else {
+    expect(false, "validation: corrupt header length -> .notSafetensors")
+}
+if case .notSafetensors = ModelCatalog.validateSafetensors(at: ggufURL, family: nil) {
+    expect(true, "validation: a GGUF file is not a safetensors file")
+} else {
+    expect(false, "validation: a GGUF file is not a safetensors file")
+}
+expect(ModelCatalog.validateSafetensors(at: tmp.appendingPathComponent("missing2.safetensors"),
+                                        family: .sdxlCheckpoint).isOK == false,
+       "validation: a missing file is rejected")
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

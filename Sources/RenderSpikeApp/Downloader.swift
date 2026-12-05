@@ -860,8 +860,17 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     /// goes segmented; small files keep the Build 2 single-stream
     /// path (blob when source-bound, fresh otherwise).
     private func beginTransfer(spec: ModelFileSpec, source: DownloadSource) {
+        // An existing segment state resumes as segmented on its
+        // bound source — INCLUDING an already-complete one
+        // (Build 4): a crash between the final chunk's persist
+        // and assembly leaves every byte on disk, and
+        // startSegmented's scheduling pass sees no chunks to
+        // launch and kicks assembly directly. Build 3 skipped
+        // complete states here and fell through to a fresh
+        // plan — a full re-download of a file that was already
+        // fully landed.
         if let existing = loadSegmentState(for: spec.fileName),
-           existing.totalBytes == spec.size, !existing.isComplete {
+           existing.totalBytes == spec.size {
             let bound = DownloadSource(rawValue: existing.sourceRaw) ?? source
             startSegmented(spec: spec, source: bound, state: existing)
             return
@@ -963,9 +972,10 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         let toLaunch: [(segment: SegmentPlan, chunk: (start: Int64, end: Int64))] = lock.withLock {
             guard segmentContext === ctx, !ctx.userCancelled, !ctx.tornDown else { return [] }
             ctx.sessionKind = kind
-            let live = Set(ctx.taskSegments.values)
-            return ctx.state.segments.compactMap { seg in
-                guard !seg.complete, !live.contains(seg.index),
+            let acts = SegmentPlanner.actions(state: ctx.state,
+                                              liveSegments: Set(ctx.taskSegments.values))
+            return acts.launchSegments.compactMap { idx in
+                guard let seg = ctx.state.segments.first(where: { $0.index == idx }),
                       let chunk = SegmentPlanner.nextChunk(for: seg) else { return nil }
                 return (seg, chunk)
             }
@@ -989,10 +999,12 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         }
         // A state loaded already complete (all chunks landed
         // before a crash) goes straight to assembly.
-        let complete: Bool = lock.withLock {
-            segmentContext === ctx && ctx.state.isComplete && ctx.taskSegments.isEmpty
+        let assemble: Bool = lock.withLock {
+            segmentContext === ctx
+                && SegmentPlanner.actions(state: ctx.state,
+                                          liveSegments: Set(ctx.taskSegments.values)).assemble
         }
-        if complete { finishSegmentedAssembly(ctx) }
+        if assemble { finishSegmentedAssembly(ctx) }
     }
 
     /// All segments landed: assemble the parts into the staging
@@ -1003,6 +1015,13 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     /// bytes.
     private func finishSegmentedAssembly(_ ctx: SegmentContext) {
         let name = ctx.spec.fileName
+        // Idempotence (Build 4): assembly may now be kicked
+        // from several paths (final append, the completion
+        // callback's scheduling pass, the watchdog sweep). Only
+        // the call that finds its context still current owns
+        // the assembly; a later duplicate is a no-op.
+        let isCurrent: Bool = lock.withLock { segmentContext === ctx }
+        guard isCurrent else { return }
         lock.withLock {
             if segmentContext === ctx { segmentContext = nil }
             if activeFile == name { activeFile = nil; activeTask = nil; activeSessionKind = nil }
@@ -1115,68 +1134,119 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     /// every landed byte) — and either way the failure is open.
     /// The 6 h resource timeout remains the guard while the app
     /// is suspended.
+    ///
+    /// Build 4: before any stall verdict, a segmented file gets
+    /// a self-heal sweep (SegmentPlanner.actions): if every
+    /// byte has landed, assembly is kicked; if an incomplete
+    /// segment has NO chunk task in flight, its chunk is
+    /// relaunched and the movement clock restarts — bytes that
+    /// stopped because a chunk was never scheduled (the Build 3
+    /// endgame wedge) are a scheduling gap, not a network
+    /// stall, and the file must never sit at "Downloading"
+    /// indefinitely: within one tick of this sweep it either
+    /// advances, assembles, or — only when every incomplete
+    /// segment genuinely has a task in flight and nothing has
+    /// moved for 300 s — fails openly as Stalled.
     private func watchdogTick() {
-        let stalled: (name: String, task: URLSessionDownloadTask?)? = lock.withLock {
-            guard let name = activeFile else { return nil }
-            let aggregate: Int64
-            var singleTask: URLSessionDownloadTask? = nil
-            if let ctx = segmentContext, ctx.spec.fileName == name {
-                aggregate = ctx.aggregateReceived
-            } else if let task = activeTask {
-                aggregate = task.countOfBytesReceived
-                singleTask = task
-            } else {
-                return nil
-            }
-            if aggregate != (lastReceived[name] ?? 0) {
-                lastReceived[name] = aggregate
-                lastMovementAt[name] = Date()
-                return nil
-            }
-            guard let last = lastMovementAt[name],
-                  Date().timeIntervalSince(last) > 300 else { return nil }
-            return (name, singleTask)
+        enum Outcome {
+            case idle
+            case healAssemble(SegmentContext)
+            case healRelaunch(SegmentContext)
+            case stalledSegmented(String)
+            case stalledSingle(String, URLSessionDownloadTask)
         }
-        guard let stalled else { stopWatchdogIfIdle(); return }
-        guard let singleTask = stalled.task else {
+        let outcome: Outcome = lock.withLock {
+            guard let name = activeFile else { return .idle }
+            if let ctx = segmentContext, ctx.spec.fileName == name {
+                let acts = SegmentPlanner.actions(
+                    state: ctx.state, liveSegments: Set(ctx.taskSegments.values))
+                if acts.assemble { return .healAssemble(ctx) }
+                if !acts.launchSegments.isEmpty {
+                    // A chunk was never scheduled (or its task
+                    // vanished without an error): relaunch from
+                    // the persisted offsets and restart the
+                    // movement clock. After this pass the
+                    // segments have live tasks, so a later tick
+                    // can still reach the genuine stall verdict
+                    // below if no bytes move.
+                    lastReceived[name] = ctx.aggregateReceived
+                    lastMovementAt[name] = Date()
+                    return .healRelaunch(ctx)
+                }
+                let aggregate = ctx.aggregateReceived
+                if aggregate != (lastReceived[name] ?? 0) {
+                    lastReceived[name] = aggregate
+                    lastMovementAt[name] = Date()
+                    return .idle
+                }
+                guard let last = lastMovementAt[name],
+                      Date().timeIntervalSince(last) > 300 else { return .idle }
+                return .stalledSegmented(name)
+            }
+            if let task = activeTask {
+                let aggregate = task.countOfBytesReceived
+                if aggregate != (lastReceived[name] ?? 0) {
+                    lastReceived[name] = aggregate
+                    lastMovementAt[name] = Date()
+                    return .idle
+                }
+                guard let last = lastMovementAt[name],
+                      Date().timeIntervalSince(last) > 300 else { return .idle }
+                return .stalledSingle(name, task)
+            }
+            return .idle
+        }
+        switch outcome {
+        case .idle:
+            stopWatchdogIfIdle()
+            return
+        case .healAssemble(let ctx):
+            finishSegmentedAssembly(ctx)
+            return
+        case .healRelaunch(let ctx):
+            launchSegmentChunks(ctx)
+            return
+        case .stalledSegmented(let stalledName):
             // Segmented stall: cancel the chunk tasks and fail
             // openly; the persisted segment offsets keep every
             // landed byte for the retry.
-            if let ctx = lock.withLock({ segmentContext }), ctx.spec.fileName == stalled.name {
+            if let ctx = lock.withLock({ segmentContext }), ctx.spec.fileName == stalledName {
                 ctx.tornDown = true
                 let tasks = Array(ctx.taskObjects.values)
                 tasks.forEach { $0.cancel() }
             }
             lock.withLock {
-                if segmentContext?.spec.fileName == stalled.name { segmentContext = nil }
-                states[stalled.name]?.status = .failed("Stalled — no data received for 5 minutes. Check the connection, then retry; the download resumes where it stopped.")
-                if activeFile == stalled.name { activeFile = nil; activeTask = nil; activeSessionKind = nil }
+                if segmentContext?.spec.fileName == stalledName { segmentContext = nil }
+                states[stalledName]?.status = .failed("Stalled — no data received for 5 minutes. Check the connection, then retry; the download resumes where it stopped.")
+                if activeFile == stalledName { activeFile = nil; activeTask = nil; activeSessionKind = nil }
             }
             schedulePersist()
-            notify(stalled.name, force: true)
+            notify(stalledName, force: true)
             pumpQueue()
             return
+        case .stalledSingle(let stalledName, let singleTask):
+            let stalled = (name: stalledName, task: singleTask)
+            singleTask.cancel(byProducingResumeData: { [weak self] resumeData in
+                guard let self else { return }
+                if let resumeData {
+                    self.storeResume(resumeData, for: stalled.name)
+                } else {
+                    // A failure that produces no resume data clears any
+                    // stale blob (Build-12 fix) — a later retry must not
+                    // resurrect a dead transfer.
+                    self.clearResume(for: stalled.name)
+                }
+                self.lock.withLock {
+                    self.states[stalled.name]?.status = .failed("Stalled — no data received for 5 minutes. Check the connection, then retry; the download resumes where it stopped.")
+                    self.activeFile = nil
+                    self.activeTask = nil
+                    self.activeSessionKind = nil
+                }
+                self.schedulePersist()
+                self.notify(stalled.name, force: true)
+                self.pumpQueue()
+            })
         }
-        singleTask.cancel(byProducingResumeData: { [weak self] resumeData in
-            guard let self else { return }
-            if let resumeData {
-                self.storeResume(resumeData, for: stalled.name)
-            } else {
-                // A failure that produces no resume data clears any
-                // stale blob (Build-12 fix) — a later retry must not
-                // resurrect a dead transfer.
-                self.clearResume(for: stalled.name)
-            }
-            self.lock.withLock {
-                self.states[stalled.name]?.status = .failed("Stalled — no data received for 5 minutes. Check the connection, then retry; the download resumes where it stopped.")
-                self.activeFile = nil
-                self.activeTask = nil
-                self.activeSessionKind = nil
-            }
-            self.schedulePersist()
-            self.notify(stalled.name, force: true)
-            self.pumpQueue()
-        })
     }
 
     // MARK: - Notify (throttled)
@@ -1483,11 +1553,16 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     }
 
     /// Completion for a chunk task. Success (error == nil) was
-    /// already handled by didFinishDownloadingTo. Cancellation
-    /// is bookkeeping noise owned by whoever cancelled (user,
-    /// watchdog, handover). A real error relaunches the segment's
-    /// chunk from its persisted offset; three failures of the
-    /// same segment fail the file openly, parts kept.
+    /// already handled by didFinishDownloadingTo — but the
+    /// scheduling pass there ran while THIS task was still
+    /// registered, so the finished segment's next chunk was
+    /// skipped (Build 3's 99% wedge); the success path below
+    /// re-runs the pass now that the registration is gone.
+    /// Cancellation is bookkeeping noise owned by whoever
+    /// cancelled (user, watchdog, handover). A real error
+    /// relaunches the segment's chunk from its persisted
+    /// offset; three failures of the same segment fail the
+    /// file openly, parts kept.
     private func segmentDidComplete(ctx: SegmentContext, task: URLSessionDownloadTask, error: Error?) {
         let name = ctx.spec.fileName
         let segIndex: Int? = lock.withLock {
@@ -1498,7 +1573,28 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             taskToFile.removeValue(forKey: task.taskIdentifier)
             return idx
         }
-        guard let error else { return }
+        guard let error else {
+            // Build 4 root fix: schedule from HERE, with the
+            // finished task's registration removed. In Build 3
+            // this path returned without scheduling, so a
+            // segment's next chunk was launched only by a
+            // different segment's append, an error, or a
+            // handover — and in the endgame (one incomplete
+            // segment, its chunk the last in flight) nothing
+            // ever launched the final chunk: the file sat at
+            // "Downloading" with every byte but a few KB landed
+            // and no task in flight (André's VAE, 2026-12-05:
+            // 99%, the missing piece was one 38,272-byte tail
+            // chunk). launchSegmentChunks re-derives the live
+            // set under the lock, so this pass is exact — and
+            // its trailing check also kicks assembly if the
+            // state is complete with no tasks left.
+            let act: Bool = lock.withLock {
+                segmentContext === ctx && !ctx.tornDown && !ctx.userCancelled && !ctx.handingOver
+            }
+            if act { launchSegmentChunks(ctx) }
+            return
+        }
         if (error as NSError).code == NSURLErrorCancelled { return }
         let act: Bool = lock.withLock {
             guard segmentContext === ctx, !ctx.tornDown, !ctx.userCancelled, !ctx.handingOver,
@@ -1587,6 +1683,28 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             clearResume(for: name)
             finishVerifyFailure(spec: spec, message: "\(name) is not a valid model file (\(problem)). It was deleted — download it again.")
             return
+        }
+        // Full structural validation (Build 5): the header parse
+        // above only proves the header is JSON. A truncated file
+        // (tensor data_offsets beyond EOF) or a
+        // wrong-architecture file (DiT keys instead of SDXL)
+        // passes it and only fails inside the engine at
+        // generation time — André's imported LUSTIFY showed
+        // Ready, then sd.cpp refused it with "data offsets out
+        // of bounds for tensor 'blocks.4.attn.wq.weight'".
+        // Validate the whole tensor table + family signature
+        // here, where the failure can still name itself plainly.
+        // This runs for downloads, Files imports and the
+        // on-demand "Verify now" of an already-imported file
+        // alike — all three funnel through runVerify.
+        if name.hasSuffix(".safetensors") {
+            let verdict = ModelCatalog.validateSafetensors(at: staging, family: spec.family)
+            if !verdict.isOK {
+                try? FileManager.default.removeItem(at: staging)
+                clearResume(for: name)
+                finishVerifyFailure(spec: spec, message: ModelCatalog.validationMessage(verdict, spec: spec))
+                return
+            }
         }
         // Unknown catalogue size (import-only files): adopt the
         // staged file's real size so verify progress is a real
