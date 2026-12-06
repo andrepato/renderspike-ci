@@ -60,6 +60,21 @@ struct SDRequest: Sendable {
     /// 15-step partial run). Off in normal runs; the Create
     /// settings toggle turns it on for a diagnostics run.
     var graphDebug: Bool = false
+    /// Build 13: preview interval in steps (the wrapper's default
+    /// is 5). The engine's preview op logs per-channel latent
+    /// statistics at every preview point, so the short diagnostic
+    /// run sets 1 and gets the full per-step latent trajectory.
+    var previewInterval: Int = 5
+    /// Build 13: true when this request is the Create tab's short
+    /// diagnostic run (5 steps, fixed seed) — recorded in the
+    /// diagnostics header so the record self-describes.
+    var diagnosticRun: Bool = false
+    /// Build 13: forced segmented UNet compute (the behaviour of
+    /// every build so far). False runs the monolithic graph — a
+    /// diagnostic comparison for the segmented handoff, viable
+    /// only at small canvas (the watchdog kills the monolithic
+    /// graph at full size).
+    var segmentedCompute: Bool = true
 
     /// One-line run context appended to a surfaced generation
     /// failure (Build 6): everything needed to diagnose the run
@@ -124,7 +139,7 @@ final class SDEngine: @unchecked Sendable {
                 "prompt=\(request.prompt)",
                 "negative=\(request.negativePrompt)",
                 "size=\(request.width)x\(request.height) steps=\(request.steps) seed=\(request.seed) cfg=\(request.cfgScale) sampler=\(request.sampler)",
-                "flash_attn_requested=\(request.flashAttn ? "auto" : "off") backend=\(request.backend) graph_debug=\(request.graphDebug ? "on" : "off")",
+                "flash_attn_requested=\(request.flashAttn ? "auto" : "off") backend=\(request.backend) graph_debug=\(request.graphDebug ? "on" : "off") diagnostic_run=\(request.diagnosticRun ? "on" : "off") preview_interval=\(request.previewInterval) segmented=\(request.segmentedCompute ? "on" : "off")",
                 "metal \(MetalSnapshot.line())",
             ])
             box.onProgress = { step, steps in
@@ -179,7 +194,9 @@ final class SDEngine: @unchecked Sendable {
                                             sampler_method: method,
                                             sampler_scheduler: scheduler,
                                             log: sdLogThunk,
-                                            graph_debug: request.graphDebug ? 1 : 0)
+                                            graph_debug: request.graphDebug ? 1 : 0,
+                                            preview_interval: Int32(request.previewInterval),
+                                            segmented_compute: request.segmentedCompute ? 1 : 0)
                                         return sdw_generate(&params, sdProgressThunk, sdPreviewThunk,
                                                             Unmanaged.passUnretained(box).toOpaque(),
                                                             &outRGB, &outW, &outH, &errBuf, 1024)

@@ -116,6 +116,22 @@ struct VideoView: View {
 
     private var wanEntry: ModelEntry? { ModelCatalog.entry(id: "wan22-ti2v-5b") }
     private var wanReady: Bool { wanEntry.map(ModelCatalog.isReady) ?? false }
+    /// Build 13: the Generate gate as pure logic (VideoGate) —
+    /// a selected still + every Wan role file verified. The
+    /// motion prompt no longer gates (it silently disabled the
+    /// button after every relaunch in Builds 1-12), and every
+    /// unmet requirement renders as a named line under the
+    /// button instead of a silent grey.
+    private var wanRoles: [VideoGate.RoleState] {
+        (wanEntry?.files ?? []).map {
+            VideoGate.RoleState(role: $0.role, fileName: $0.fileName, status: ModelCatalog.status(of: $0))
+        }
+    }
+    private var videoBlockers: [String] {
+        VideoGate.blockers(stillSelected: selectedStill != nil,
+                           setPresent: wanEntry != nil,
+                           roles: wanRoles)
+    }
     private var stills: [GenerationRecord] { appModel.gallery.filter { $0.kind == "image" } }
     private var selectedStill: GenerationRecord? {
         stills.first { $0.id == selectedStillID } ?? stills.first
@@ -138,7 +154,7 @@ struct VideoView: View {
                                 HStack {
                                     Text(file.fileName).font(.footnote).lineLimit(1)
                                     Spacer()
-                                    Text(ModelCatalog.status(of: file) == .verified ? "Ready" : "Missing")
+                                    Text(ModelCatalog.status(of: file) == .verified ? "Ready" : (ModelCatalog.status(of: file) == .missing ? "Missing" : "Not verified"))
                                         .font(.footnote.weight(.semibold))
                                         .foregroundStyle(ModelCatalog.status(of: file) == .verified ? .green : .orange)
                                 }
@@ -209,7 +225,14 @@ struct VideoView: View {
                         }
                     } else {
                         Button("Generate video") { startJob() }
-                            .disabled(!wanReady || selectedStill == nil || motionPrompt.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .disabled(!videoBlockers.isEmpty)
+                        if !videoBlockers.isEmpty {
+                            ForEach(videoBlockers, id: \.self) { blocker in
+                                Label(blocker, systemImage: "exclamationmark.circle")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     if job.finished {
                         Label("Saved to Gallery", systemImage: "checkmark.circle.fill")

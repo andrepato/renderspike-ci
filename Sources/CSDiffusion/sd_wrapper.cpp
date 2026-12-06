@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -281,7 +282,8 @@ int sdw_generate(const sdw_params_t * params,
         // decode now runs exactly once per generate: the final
         // image. Interval stays 5; the frame is latent-resolution
         // (104×152 at 832×1216), upscaled by the app's PiP view.
-        if (sd_set_preview_callback(on_preview, "proj", 5, true, false, nullptr) != SD_STATUS_OK) {
+        const int preview_interval = params->preview_interval > 0 ? params->preview_interval : 5;
+        if (sd_set_preview_callback(on_preview, "proj", preview_interval, true, false, nullptr) != SD_STATUS_OK) {
             wlog("SDW preview callback registration (proj) was refused");
         }
     } else {
@@ -330,7 +332,7 @@ int sdw_generate(const sdw_params_t * params,
         // Builds 7-9 — bounds each compute to one annotated block
         // (17 UNet segments, observed <= ~2.3 s each). The video path
         // builds its own ctx options and is NOT forced.
-        if (sd_opt_set_bool(opt, "force_segmented_compute", true) != SD_STATUS_OK)
+        if (sd_opt_set_bool(opt, "force_segmented_compute", params->segmented_compute != 0) != SD_STATUS_OK)
             wlog("SDW OPT REJECTED force_segmented_compute");
         if (backend && backend[0]) {
             if (sd_opt_set_string(opt, "backend", backend) != SD_STATUS_OK)
@@ -600,6 +602,44 @@ int sdw_generate(const sdw_params_t * params,
     if (!tensor_to_rgb(sd_result_get_image(result, 0), out_rgb, out_width, out_height)) {
         set_error(err_buf, err_buf_len, "result image tensor has an unexpected layout");
         goto cleanup;
+    }
+    {
+        // Build 13: statistics of the exact bytes that become the
+        // saved PNG — the last link of the stats chain (sampler
+        // latent -> vae-in -> vae-out -> these U8 values). A
+        // healthy photograph has per-channel std well under the
+        // mean's scale and little mass at 0/255; uniform rainbow
+        // static (Build 12's output) reads as near-maximal std
+        // with heavy saturation at both rails.
+        const uint8_t * rgb = *out_rgb;
+        const size_t pixels = static_cast<size_t>(*out_width) * static_cast<size_t>(*out_height);
+        if (rgb && pixels > 0) {
+            std::string line = "SDW OUTPUT STATS";
+            for (int c = 0; c < 3; ++c) {
+                double sum = 0.0, sumsq = 0.0;
+                int mn = 255, mx = 0;
+                uint64_t rail_lo = 0, rail_hi = 0;
+                for (size_t i = 0; i < pixels; ++i) {
+                    const int v = rgb[i * 3 + c];
+                    sum += v;
+                    sumsq += static_cast<double>(v) * v;
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                    if (v == 0) ++rail_lo;
+                    if (v == 255) ++rail_hi;
+                }
+                const double mean = sum / static_cast<double>(pixels);
+                double var = sumsq / static_cast<double>(pixels) - mean * mean;
+                if (var < 0) var = 0;
+                char buf[192];
+                snprintf(buf, sizeof(buf), " ch%d mean=%.2f std=%.2f min=%d max=%d at0=%.3f at255=%.3f",
+                         c, mean, sqrt(var), mn, mx,
+                         static_cast<double>(rail_lo) / static_cast<double>(pixels),
+                         static_cast<double>(rail_hi) / static_cast<double>(pixels));
+                line += buf;
+            }
+            wlog(line);
+        }
     }
     rc = 0;
 

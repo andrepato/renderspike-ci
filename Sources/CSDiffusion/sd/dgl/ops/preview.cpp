@@ -2,11 +2,13 @@
 
 #include "dgl/models/denoising_parameterization.h"
 
+#include <cmath>
 #include <cstdint>
 
 #include "api/tensor.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/gpu_fault.h"
+#include "core/tensor_stats.h"
 #include "dgl/models/circular_axes.h"
 #include "dgl/models/diffusion_prediction.h"
 #include "dgl/models/dit.h"
@@ -26,6 +28,13 @@ namespace sd::dgl::ops {
     // preview, unsupported mode) return true.
     static bool preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, sd_preview_cb_t step_callback, void* step_callback_data, bool is_noisy) {
         bool is_video           = preview_latent_tensor_is_video(latents);
+        // Build 13: per-channel statistics of the tensor being
+        // previewed — for denoised previews (the app's mode) that
+        // is the x0 prediction, NOT the sampler state (the state
+        // and the finished latent are logged by PreviewSession as
+        // where=state / where=final). Build 12's completed-but-
+        // noise run had no such measurement in its record.
+        LOG_INFO("%s", sd::diag::tensor_stats_line("sample", latents, is_video ? 3 : 2, step).c_str());
         uint32_t dim            = is_video ? static_cast<uint32_t>(latents.shape()[3]) : static_cast<uint32_t>(latents.shape()[2]);
         const bool sefi         = sd_version_is_sefi_image(version);
         const int channel_start = sefi ? SefiFlowDenoiser::kSemChannels : 0;
@@ -151,6 +160,10 @@ namespace sd::dgl::ops {
         if (preview_mode != PREVIEW_NONE) {
             LOG_WARN("Unsupported preview mode: %d", static_cast<int>(preview_mode));
         }
+        // Build 13: this bool function previously fell off its
+        // end on this path (undefined behaviour under clang;
+        // unreachable with the modes the app registers).
+        return false;
     }
 
     class PreviewSession final : public SamplingObserverSession {
@@ -228,6 +241,16 @@ namespace sd::dgl::ops {
             : run_(run), decoder_(std::move(decoder)), mode_(mode), circular_x_(circular_x), circular_y_(circular_y), tiling_(std::move(tiling)) {}
 
         void before_prediction(const SamplingStep& step, const Tensor<float>& x) override {
+            // Build 13: statistics of the sampler STATE itself at
+            // every completed step — step 0 is the injected noise
+            // (std ~= sigma_max ~= 14.6 on the Karras schedule),
+            // and the trajectory shows whether sampling converges
+            // toward a structured latent or wanders. Logged
+            // unconditionally (not just at preview points): the
+            // denoised-prediction stats in preview_image cannot
+            // see this tensor.
+            if (step.completes_step)
+                LOG_INFO("%s", sd::diag::tensor_stats_line("state", x, x.dim() == 5 ? 3 : 2, static_cast<int>(step.index)).c_str());
             if (!selected(step) || !run_.events.callbacks().noisy)
                 return;
             auto noisy = x * run_.parameterization.scalings(step.sigma)[2];
@@ -236,9 +259,53 @@ namespace sd::dgl::ops {
             show(step, noisy, true);
         }
 
-        void after_prediction(const SamplingStep& step, const Tensor<float>&, const sd::guidance::GuiderOutput& prediction) override {
+        void after_prediction(const SamplingStep& step, const Tensor<float>& x, const sd::guidance::GuiderOutput& prediction) override {
+            if (selected(step)) {
+                // Build 13: the single most decisive number for a
+                // completed-but-noise run. The denoised prediction
+                // is x0 = x - sigma * eps_pred, so (x - pred) is
+                // eps_pred up to the positive factor sigma, and
+                // cos(x - pred, x) is the correlation between the
+                // predicted eps and the sampler state. At step 0
+                // the state IS the injected noise: a healthy UNet
+                // scores ~0.99+; a broken one (wrong weights path,
+                // bad attention, stale segment handoff) scores far
+                // lower, and DPM++ 2M then integrates the mismatch
+                // into a noise-like final latent no matter how
+                // clean the sampler math is. Decided ~20 s into
+                // the run instead of after 11 minutes.
+                const auto& xv = x.values();
+                const auto& pv = prediction.pred.values();
+                if (!xv.empty() && xv.size() == pv.size()) {
+                    double dot = 0.0, nx = 0.0, nd = 0.0, sx = 0.0;
+                    for (size_t i = 0; i < xv.size(); ++i) {
+                        const double d = static_cast<double>(xv[i]) - pv[i];
+                        dot += d * xv[i];
+                        nx += static_cast<double>(xv[i]) * xv[i];
+                        nd += d * d;
+                        sx += xv[i];
+                    }
+                    const double n    = static_cast<double>(xv.size());
+                    const double mean = sx / n;
+                    double var        = nx / n - mean * mean;
+                    if (var < 0)
+                        var = 0;
+                    const double denom = std::sqrt(nx * nd);
+                    LOG_INFO("LATENT STATS where=pred-eps step=%d eps_corr=%.4f x_mean=%.4f x_std=%.4f",
+                             static_cast<int>(step.index),
+                             denom > 0 ? dot / denom : 0.0, mean, std::sqrt(var));
+                }
+            }
             if (selected(step) && run_.events.callbacks().denoised)
                 show(step, prediction.pred, false);
+        }
+
+        void end(const Tensor<float>& output) override {
+            // Build 13: the sampler's finished latent, before any
+            // conversion or decode — the tensor whose statistics
+            // decide "sampling side" vs "decode side" together
+            // with the vae-in / vae-raw / vae-out lines.
+            LOG_INFO("%s", sd::diag::tensor_stats_line("final", output, output.dim() == 5 ? 3 : 2).c_str());
         }
     };
 

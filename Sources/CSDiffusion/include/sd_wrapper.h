@@ -76,6 +76,22 @@ typedef struct {
     // (Build 10 record: 60,070 encode lines, ~18 s/step). It is a
     // diagnostics-only switch now, off in normal runs.
     int graph_debug;
+    // Build 13: preview callback interval in steps (<= 0 keeps the
+    // historical 5). The engine's preview op also logs per-channel
+    // latent statistics at every preview point, so interval 1 in
+    // the app's short diagnostic run yields the full per-step
+    // latent trajectory in the diagnostics record.
+    int preview_interval;
+    // Build 13: != 0 → force_segmented_compute (the behaviour of
+    // every build so far: the UNet graph is cut into segments so
+    // no single command buffer trips the GPU watchdog). 0 →
+    // monolithic graph, a DIAGNOSTIC COMPARISON ONLY (both Build
+    // 13 reviewers ranked the segmented handoff the #1 suspect
+    // for the completed-but-noise output): at full canvas the
+    // monolithic graph is expected to be watchdog-killed, so the
+    // comparison run belongs at 512x512, where one step's
+    // eps-correlation line is all it needs to produce.
+    int segmented_compute;
 } sdw_params_t;
 
 /// Blocking text-to-image generation (Euler a, CFG via

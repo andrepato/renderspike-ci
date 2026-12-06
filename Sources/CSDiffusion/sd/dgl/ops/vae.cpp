@@ -1,6 +1,8 @@
 #include "dgl/ops/vae.h"
 
 #include "core/image_tensor.h"
+#include "core/tensor_stats.h"
+#include "core/util.h"
 #include "dgl/models/circular_axes.h"
 #include "dgl/models/vae.h"
 
@@ -43,6 +45,12 @@ namespace sd::dgl::ops {
         models::CircularAxesScope axes(model, options.circular_x, options.circular_y);
         VAETilingScope tiling(model, options);
         model.validate_vae_latent(latent);
+        // Build 13: statistics of the latent actually handed to
+        // the decoder (post to_vae conversion) and of the decoded
+        // float output — the two measurements that, with the
+        // preview op's sampler-latent stats, localise a bad-output
+        // fault to sampling, conversion, or decode in one run.
+        LOG_INFO("%s", sd::diag::tensor_stats_line("vae-in", latent, latent.dim() == 5 ? 3 : 2).c_str());
         if (latent.dim() == 4 && latent.shape().back() > 1) {
             Tensor<float> video;
             for (int64_t i = 0; i < latent.shape().back(); ++i) {
@@ -62,11 +70,13 @@ namespace sd::dgl::ops {
                 }
                 sd::ops::slice_assign(&video, 2, i, i + 1, frame.unsqueeze(2));
             }
+            LOG_INFO("%s", sd::diag::tensor_stats_line("vae-out", video, 2, -1, true).c_str());
             return video;
         }
         auto output = model.decode_vae_latents(latent, latent.dim() == 5);
         if (output.empty())
             throw std::runtime_error("VAE did not return pixels");
+        LOG_INFO("%s", sd::diag::tensor_stats_line("vae-out", output, output.dim() == 5 ? 3 : 2, -1, true).c_str());
         return output;
     }
 

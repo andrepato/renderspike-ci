@@ -125,12 +125,28 @@ struct CreateView: View {
     /// — the decisive A/B for the UNet engine_execute failure.
     @AppStorage("diagFlashAttnMode") private var flashAttnMode = "auto"
     @AppStorage("diagGraphDebug") private var graphDebug = false
+    /// Build 13: the short diagnostic run — 5 steps, fixed seed,
+    /// per-step latent statistics — for localising the Build 12
+    /// completed-but-noise output fault in ~3 minutes.
+    @AppStorage("diagShortRun") private var shortDiagRun = false
+    /// Build 13: forced segmented compute (default on, the
+    /// behaviour of every build so far). Turning it off runs the
+    /// monolithic UNet graph — a diagnostic comparison only, and
+    /// only viable at 512 × 512 (the watchdog kills the
+    /// monolithic graph at full size).
+    @AppStorage("diagSegmentedCompute") private var segmentedCompute = true
     @State private var latestDiagURL: URL?
 
     private let sizes: [(label: String, w: Int, h: Int)] = [
         ("832 × 1216", 832, 1216),
         ("1216 × 832", 1216, 832),
         ("1024 × 1024", 1024, 1024),
+        // Build 13: small canvas for the monolithic-graph
+        // diagnostic comparison (the unsegmented UNet graph is
+        // watchdog-killed at the sizes above; at 512 × 512 one
+        // step fits, and one step's eps correlation is the
+        // measurement that comparison exists for).
+        ("512 × 512", 512, 512),
     ]
     private let samplers = ["DPM++ 2M Karras", "DPM++ SDE Karras", "Euler a"]
 
@@ -213,6 +229,16 @@ struct CreateView: View {
                         Text("Diagnostic switch. Logs every GPU graph node into the Diagnostics record — needed to see exactly what a faulting command buffer contained, but it slows generation down heavily. Leave off for normal runs.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Short diagnostic run", isOn: $shortDiagRun)
+                        Text("Diagnostic switch. Generates with 5 steps and fixed seed 42 at the size, sampler and CFG above, and logs per-step latent statistics into the Diagnostics record (about 3 minutes at 832 × 1216 instead of 11). The picture from 5 steps is unfinished by design — the record's LATENT STATS lines are the product. Leave off for normal runs.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Segmented compute", isOn: $segmentedCompute)
+                        Text("Normally on: the model graph runs in segments so no single GPU job trips the system watchdog. Turn off ONLY for a diagnostic comparison at 512 × 512 with the short diagnostic run on — the unsegmented graph at full size is killed by the watchdog before it finishes a step.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Toggle("Random seed", isOn: $randomSeed)
                     if !randomSeed {
                         HStack {
@@ -287,16 +313,25 @@ struct CreateView: View {
         guard let entry = selectedCheckpoint, let file = entry.files.first else { return }
         let size = sizes.first { $0.label == sizeLabel } ?? sizes[0]
         let seed = randomSeed ? Int.random(in: 0...Int(Int32.max)) : (Int(seedText) ?? 0)
+        // Build 13: the short diagnostic run overrides steps and
+        // seed and densifies the preview (hence latent-stats)
+        // interval to every step; size, sampler, CFG, prompt and
+        // flash-attention mode stay exactly as set above, so the
+        // UNet path exercised is the production one.
         let request = SDRequest(
             modelPath: ModelCatalog.url(forFile: file.fileName).path,
             prompt: prompt,
             negativePrompt: negativePrompt,
             width: size.w, height: size.h,
-            steps: Int(steps), seed: seed,
+            steps: shortDiagRun ? 5 : Int(steps),
+            seed: shortDiagRun ? 42 : seed,
             cfgScale: Float(cfg),
             sampler: sampler,
             flashAttn: flashAttnMode == "auto",
             graphDebug: graphDebug,
+            previewInterval: shortDiagRun ? 1 : 5,
+            diagnosticRun: shortDiagRun,
+            segmentedCompute: segmentedCompute,
             loraPath: loraPath,
             loraStrength: Float(loraWeight))
         job.start(request: request, modelName: entry.name,

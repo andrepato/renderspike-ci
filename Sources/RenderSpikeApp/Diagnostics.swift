@@ -45,6 +45,13 @@ enum DiagSummary {
         var runnerFailure: String?
         /// Last "ENC exec ... measure" line per runner desc.
         var execMeasures: [String]
+        /// Build 13: the latent/output statistics lines of the
+        /// run, in stream order ("LATENT STATS where=sample /
+        /// vae-in / vae-out ..." from the engine, "SDW OUTPUT
+        /// STATS ..." from the wrapper), cleaned for display.
+        /// These are the measurements that split a bad-output
+        /// fault between sampling and decode.
+        var statsLines: [String] = []
 
         /// One-liner for the failure context / RunLog: the
         /// resolved truth, never the requested mode.
@@ -84,7 +91,11 @@ enum DiagSummary {
         var runnerFailure: String?
         var measures: [String: String] = [:]
         var measureOrder: [String] = []
+        var statsLines: [String] = []
         for raw in lines {
+            if raw.contains("LATENT STATS") || raw.contains("OUTPUT STATS") {
+                statsLines.append(clean(raw))
+            }
             if raw.contains("ENC FA module=diffusion") {
                 if let resolved = token(after: "resolved=", in: raw) {
                     diffusionFA = resolved
@@ -106,7 +117,8 @@ enum DiagSummary {
         return Resolved(diffusionFA: diffusionFA,
                         probeVerdict: probeVerdict,
                         runnerFailure: runnerFailure,
-                        execMeasures: measureOrder.map { measures[$0]! })
+                        execMeasures: measureOrder.map { measures[$0]! },
+                        statsLines: statsLines)
     }
 
     /// Is this line worth keeping in the (bounded) in-memory
@@ -116,6 +128,7 @@ enum DiagSummary {
         line.contains("ENC ") || line.contains("SDW ") ||
         line.contains("flash attention") || line.contains("sampling") ||
         line.contains("FAILTRAIL") || line.contains("DIAG ") ||
+        line.contains("STATS") ||
         line.contains("SD ERR") || line.contains("SD WRN")
     }
 }
@@ -264,6 +277,9 @@ final class GenerateDiagnostics: @unchecked Sendable {
         }
         for measure in summary.execMeasures {
             writeLocked("exec_measure \(measure)")
+        }
+        for stats in summary.statsLines {
+            writeLocked("stats \(stats)")
         }
         writeLocked("metal_at_end \(MetalSnapshot.line())")
         if let errorText, !errorText.isEmpty {

@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "core/tensor_ggml.hpp"
+#include "core/tensor_stats.h"
 #include "model/common/block.hpp"
 #include "model/vae/vae_tiling.hpp"
 #include "model_manager.h"
@@ -365,6 +366,11 @@ public:
             LOG_ERROR("vae decode compute failed");
             return {};
         }
+        // Build 13: statistics of the decoder's raw output BEFORE
+        // the [0,1] map — after the map, exploded values are
+        // clamped invisible and a noise decode is indistinguishable
+        // from a saturated photograph in the stats.
+        LOG_INFO("%s", sd::diag::tensor_stats_line("vae-raw", output, output.dim() == 5 ? 3 : 2).c_str());
         if (scale_input) {
             scale_tensor_to_0_1(&output);
         }

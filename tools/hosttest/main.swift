@@ -22,7 +22,7 @@ import Foundation
 // conversion — the path whose 24-bit bitmap context made every
 // still "could not be decoded" on the Video tab.
 // Run with:
-//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift Sources/RenderSpikeApp/PromptAssistant.swift Sources/RenderSpikeApp/Diagnostics.swift Sources/RenderSpikeApp/PixelConvert.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
+//   swiftc Sources/RenderSpikeApp/ModelCatalog.swift Sources/RenderSpikeApp/DownloadSource.swift Sources/RenderSpikeApp/SegmentedDownload.swift Sources/RenderSpikeApp/PromptAssistant.swift Sources/RenderSpikeApp/Diagnostics.swift Sources/RenderSpikeApp/PixelConvert.swift Sources/RenderSpikeApp/VideoGate.swift tools/hosttest/main.swift -o /tmp/rs-host-test && /tmp/rs-host-test
 // Exits non-zero on the first failed expectation.
 
 var failures = 0
@@ -1049,6 +1049,94 @@ do {
         expect(PixelConvert.rgb(fromRGBA: rgba, width: decoded.width, height: decoded.height) == expected,
                "fixture: RGBA round-trip through PixelConvert == saved-still pixels")
     }
+}
+
+// MARK: - Build 13: VideoGate (the Video tab's Generate gating)
+//
+// André's Build 12 report: still selected, Generate stayed
+// greyed out — the old gate included the @State motion prompt
+// (empty after every relaunch) and explained nothing. The gate
+// is now: still selected + Wan set present + every role file
+// verified, with a named blocker line per unmet requirement.
+do {
+    func role(_ role: String, _ file: String, _ status: ModelCatalog.FileStatus) -> VideoGate.RoleState {
+        VideoGate.RoleState(role: role, fileName: file, status: status)
+    }
+    let allReady = [
+        role("checkpoint", "Wan2.2-TI2V-5B-Q5_K_M.gguf", .verified),
+        role("vae", "wan2.2_vae.safetensors", .verified),
+        role("textEncoder", "umt5-xxl-encoder-Q4_K_M.gguf", .verified),
+    ]
+    expect(VideoGate.canGenerate(stillSelected: true, setPresent: true, roles: allReady),
+           "videogate: still + complete verified set enables Generate")
+    expect(VideoGate.blockers(stillSelected: true, setPresent: true, roles: allReady).isEmpty,
+           "videogate: no blockers when enabled")
+
+    let noStill = VideoGate.blockers(stillSelected: false, setPresent: true, roles: allReady)
+    expect(noStill.count == 1 && noStill[0].contains("still"),
+           "videogate: no still selected names the still blocker")
+    expect(!VideoGate.canGenerate(stillSelected: false, setPresent: true, roles: allReady),
+           "videogate: no still disables Generate")
+
+    let vaeMissing = [
+        role("checkpoint", "Wan2.2-TI2V-5B-Q5_K_M.gguf", .verified),
+        role("vae", "wan2.2_vae.safetensors", .missing),
+        role("textEncoder", "umt5-xxl-encoder-Q4_K_M.gguf", .verified),
+    ]
+    let vaeBlockers = VideoGate.blockers(stillSelected: true, setPresent: true, roles: vaeMissing)
+    expect(vaeBlockers.count == 1 && vaeBlockers[0].contains("Wan VAE") && vaeBlockers[0].contains("wan2.2_vae.safetensors") && vaeBlockers[0].contains("not downloaded"),
+           "videogate: missing VAE names the role, the file and the state")
+
+    let teUnverified = [
+        role("checkpoint", "Wan2.2-TI2V-5B-Q5_K_M.gguf", .verified),
+        role("vae", "wan2.2_vae.safetensors", .verified),
+        role("textEncoder", "umt5-xxl-encoder-Q4_K_M.gguf", .presentUnverified),
+    ]
+    let teBlockers = VideoGate.blockers(stillSelected: true, setPresent: true, roles: teUnverified)
+    expect(teBlockers.count == 1 && teBlockers[0].contains("Wan text encoder") && teBlockers[0].contains("not verified"),
+           "videogate: unverified text encoder names the role and the state")
+
+    let twoOut = VideoGate.blockers(stillSelected: true, setPresent: true, roles: [
+        role("checkpoint", "Wan2.2-TI2V-5B-Q5_K_M.gguf", .missing),
+        role("vae", "wan2.2_vae.safetensors", .verified),
+        role("textEncoder", "umt5-xxl-encoder-Q4_K_M.gguf", .missing),
+    ])
+    expect(twoOut.count == 2, "videogate: two unready roles produce two named blockers")
+
+    let setGone = VideoGate.blockers(stillSelected: true, setPresent: false, roles: [])
+    expect(setGone.count == 1 && setGone[0].contains("missing from the catalogue"),
+           "videogate: absent catalogue set is named, never silently enabled")
+    expect(!VideoGate.canGenerate(stillSelected: true, setPresent: false, roles: []),
+           "videogate: absent set disables Generate")
+}
+
+// MARK: - Build 13: DiagSummary statistics extraction
+//
+// The record footer must carry the run's LATENT STATS / OUTPUT
+// STATS lines (cleaned of the level prefix and the origin
+// suffix), in stream order — they are the fault-localising
+// measurements for the completed-but-noise failure.
+do {
+    let lines = [
+        "SD INF sampling started: method=dpm++2m, steps=5",
+        "SD INF LATENT STATS where=sample step=1 shape=[104x152x4x1] ch0 mean=0.0100 std=9.1000 min=-40.0 max=41.0 nan=0 inf=0 --- dgl/ops/preview.cpp:31",
+        "SD INF LATENT STATS where=sample step=5 shape=[104x152x4x1] ch0 mean=0.0200 std=1.1000 min=-5.0 max=5.5 nan=0 inf=0 --- dgl/ops/preview.cpp:31",
+        "SD INF LATENT STATS where=vae-in shape=[104x152x4x1] ch0 mean=0.1500 std=8.4000 min=-38.0 max=42.0 nan=0 inf=0 --- dgl/ops/vae.cpp:52",
+        "SD INF LATENT STATS where=vae-out shape=[832x1216x3x1] ch0 mean=0.5000 std=0.2000 min=0.0 max=1.0 nan=0 inf=0 --- dgl/ops/vae.cpp:80",
+        "SDW OUTPUT STATS ch0 mean=127.50 std=40.10 min=0 max=255 at0=0.010 at255=0.020",
+        "SD INF computing vae decode graph completed, taking 12.34s",
+    ]
+    let summary = DiagSummary.summarize(lines: lines)
+    expect(summary.statsLines.count == 5,
+           "diagstats: all five stats lines extracted (got \(summary.statsLines.count))")
+    expect(summary.statsLines.first?.contains("where=sample step=1") == true,
+           "diagstats: first line is the step-1 sampler latent")
+    expect(summary.statsLines.last?.contains("OUTPUT STATS") == true,
+           "diagstats: last line is the wrapper output stats")
+    expect(summary.statsLines.allSatisfy { !$0.contains(" --- ") && !$0.hasPrefix("SD INF") },
+           "diagstats: lines are cleaned of origin suffix and level prefix")
+    expect(DiagSummary.isInteresting("SD INF LATENT STATS where=vae-in ..."),
+           "diagstats: stats lines survive the interesting-line filter")
 }
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
